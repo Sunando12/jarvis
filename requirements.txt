@@ -1,0 +1,8 @@
+pyautogui>=0.9.54
+PyGetWindow>=0.0.9
+pywinauto>=0.6.8
+keyboard>=0.13.5
+pyttsx3>=2.98
+SpeechRecognition>=3.10.4
+PyAudio>=0.2.14
+playwright>=1.40.0
