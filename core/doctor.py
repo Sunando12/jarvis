@@ -380,18 +380,18 @@ class DoctorDiagnostic:
                 )
             )
 
-        # STT Whisper check
+        # STT Whisper check (non-intrusive availability check to avoid loading C++ weights in diagnostics)
         try:
             from voice.whisper_stt import WhisperTranscriber
             stt = WhisperTranscriber()
-            stt_ok = stt._ensure_model()
+            stt_ok = stt.is_available()
             results.append(
                 DiagnosticResult(
                     category="Voice & Microphone Pipeline",
                     name="faster_whisper_stt",
                     passed=stt_ok,
                     is_critical=False,
-                    detail=f"Local faster-whisper ({stt.model_size}) initialized on CPU int8" if stt_ok else "faster-whisper model initialization failed",
+                    detail=f"Local faster-whisper ({stt.model_size}) available for CPU int8" if stt_ok else "faster-whisper package not installed",
                     remediation="Install faster-whisper: pip install faster-whisper" if not stt_ok else "",
                 )
             )

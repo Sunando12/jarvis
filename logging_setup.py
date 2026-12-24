@@ -69,6 +69,10 @@ def setup_logging(
         _LOGGER_INITIALIZED = True
 
     if hud_callback:
+        # Remove any prior HUDLogHandler to prevent duplicate log emission
+        for existing in list(root_logger.handlers):
+            if isinstance(existing, HUDLogHandler):
+                root_logger.removeHandler(existing)
         hud_handler = HUDLogHandler(hud_callback)
         hud_formatter = logging.Formatter(fmt="[%(levelname)s] %(message)s")
         hud_handler.setFormatter(hud_formatter)

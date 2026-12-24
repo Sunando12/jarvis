@@ -43,7 +43,10 @@ class _HUDTestBase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.hud = _get_shared_hud()
+        try:
+            cls.hud = _get_shared_hud()
+        except tk.TclError as exc:
+            raise unittest.SkipTest(f"Tkinter/Tcl runtime unavailable in this Python environment: {exc}")
 
     def setUp(self) -> None:
         self.hud = self.__class__.hud

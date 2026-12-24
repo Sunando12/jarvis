@@ -7,6 +7,28 @@ from pathlib import Path
 from typing import Dict
 
 
+def _load_dotenv(dotenv_path: Path | None = None) -> None:
+    """Load key=value pairs from local .env into os.environ without overwriting existing vars."""
+    target = dotenv_path or (Path(__file__).resolve().parent / ".env")
+    if not target.exists() or not target.is_file():
+        return
+    try:
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
+    except OSError:
+        pass
+
+
+_load_dotenv()
+
+
 @dataclass(frozen=True)
 class Settings:
     # Verified Windows Ollama endpoint.  The client retains the hostname form
@@ -119,6 +141,14 @@ class Settings:
     # ── Logging & Telemetry ─────────────────────────────────────────────
     log_file: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "logs" / "jarvis.log")
     telemetry_file: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "logs" / "telemetry.jsonl")
+
+    # ── Hybrid AI / OpenRouter Cloud Configuration ──────────────────────
+    openai_base_url: str = field(default_factory=lambda: os.environ.get("JARVIS_OPENAI_BASE_URL", "").strip())
+    cloud_model: str = field(default_factory=lambda: os.environ.get("JARVIS_CLOUD_MODEL", "auto_free").strip())
+    hybrid_mode: str = field(default_factory=lambda: os.environ.get("JARVIS_HYBRID_MODE", "local_first").strip())
+    max_session_cost_usd: float = field(
+        default_factory=lambda: float(os.environ.get("JARVIS_MAX_SESSION_COST_USD", "0.50"))
+    )
 
 
 SETTINGS = Settings()

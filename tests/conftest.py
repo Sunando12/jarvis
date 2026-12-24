@@ -16,15 +16,11 @@ if os.path.exists(tk_dir):
 
 @pytest.fixture(autouse=True)
 def clean_system_state():
-    """Ensure global keyboard hooks and COM sessions are cleanly unhooked between test runs."""
+    """Ensure global keyboard hooks are cleanly unhooked between test runs without corrupting COM/Tcl."""
     yield
-    try:
-        import keyboard
-        keyboard.unhook_all()
-    except Exception:
-        pass
-    try:
-        import pythoncom
-        pythoncom.CoUninitialize()
-    except Exception:
-        pass
+    if "keyboard" in sys.modules:
+        try:
+            import keyboard
+            keyboard.unhook_all()
+        except Exception:
+            pass

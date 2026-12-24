@@ -73,11 +73,11 @@ def run_tool_validation_benchmark() -> None:
     print("\n[2/5] Benchmarking Pydantic Tool Validation...")
     registry = get_tool_registry()
     sample_calls = [
-        ("open_app", {"app_name": "notepad"}),
-        ("type_text", {"text": "print('hello world')", "interval_s": 0.01}),
+        ("open_application", {"name": "notepad"}),
+        ("type_in_focused_app", {"text": "print('hello world')"}),
         ("media_control", {"action": "play_pause"}),
         ("system_info", {}),
-        ("run_script", {"command": "dir", "dry_run": True}),
+        ("run_script", {"script_path": "benchmarks.py", "dry_run": True}),
     ]
 
     def run_validations() -> None:
@@ -121,6 +121,7 @@ def run_memory_retrieval_benchmark() -> None:
     print(f"  Retrieval latency: {mean_ms:.3f} ms")
     print(f"  Throughput:        {ops:,.0f} queries/sec")
 
+    mem.close()
     if os.path.exists(test_db):
         try:
             os.remove(test_db)

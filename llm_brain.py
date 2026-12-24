@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional
@@ -9,6 +10,9 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from config import SETTINGS
+from core.models import HybridRoutingMode, ModelCapability, ModelOrchestrator, OllamaAdapter, OpenAICompatibleAdapter
+from core.models.hybrid_router import load_model_preferences, save_model_preferences
+from core.security.audit_log import redact_secrets
 from voice.text_cleaner import TextCleaner
 
 SYSTEM_PROMPT = """You are J.A.R.V.I.S., a composed Windows desktop assistant. Plan and act with the supplied desktop and GUI tools.
@@ -65,9 +69,159 @@ class BrainReply:
 
 
 class OllamaBrain:
-    def __init__(self) -> None:
+    def __init__(self, orchestrator: Optional[ModelOrchestrator] = None) -> None:
         self.model: Optional[str] = None
         self.endpoint: Optional[str] = None
+        self.last_latency_ms: float = 0.0
+        self.last_usage_tokens: int = 0
+        self.last_provider: str = "ollama"
+        self.last_model: Optional[str] = None
+        self.last_is_local: bool = True
+        self.last_route_reason: str = ""
+        self.last_error: Optional[str] = None
+        self.hud_provider_mode: str = "AUTO"
+        self.selected_local_model: str = ""
+        self.selected_cloud_model: str = ""
+        if orchestrator is not None:
+            self.orchestrator = orchestrator
+        else:
+            ollama_adapter = OllamaAdapter(
+                base_url=SETTINGS.ollama_url.rstrip("/"),
+                urlopen_fn=lambda req, timeout=60.0: urlopen(req, timeout=timeout),
+            )
+            adapters: Dict[str, Any] = {"ollama": ollama_adapter}
+            oai_url = (os.environ.get("JARVIS_OPENAI_BASE_URL", "") or getattr(SETTINGS, "openai_base_url", "")).strip()
+            if oai_url:
+                adapters["openai_compatible"] = OpenAICompatibleAdapter(
+                    base_url=oai_url,
+                    api_key=os.environ.get("JARVIS_OPENAI_API_KEY"),
+                )
+            self.orchestrator = ModelOrchestrator(adapters=adapters)
+            try:
+                mode_str = getattr(SETTINGS, "hybrid_mode", "local_first")
+                self.orchestrator.hybrid_router.set_mode(HybridRoutingMode(mode_str))
+                self.orchestrator.hybrid_router.max_session_cost_usd = float(
+                    getattr(SETTINGS, "max_session_cost_usd", 0.50)
+                )
+            except Exception:
+                pass
+            cloud_model = getattr(SETTINGS, "cloud_model", "").strip()
+            if oai_url and cloud_model and cloud_model != "auto_free":
+                is_free = cloud_model.endswith(":free")
+                self.orchestrator.registry.register(
+                    ModelCapability(
+                        name=cloud_model,
+                        provider="openai_compatible",
+                        context_window=32768,
+                        tier="heavy",
+                        is_local=False,
+                        cost_per_1k_prompt_usd=0.0 if is_free else 0.002,
+                        cost_per_1k_completion_usd=0.0 if is_free else 0.006,
+                    )
+                )
+
+            try:
+                prefs = load_model_preferences()
+                saved_mode = str(prefs.get("hud_mode", "")).upper()
+                self.selected_local_model = str(prefs.get("local_model", "") or "")
+                self.selected_cloud_model = str(prefs.get("cloud_model", "") or "")
+                if saved_mode in {"LOCAL", "ONLINE", "AUTO"}:
+                    self.set_hud_provider_mode(
+                        saved_mode,
+                        selected_model=(self.selected_local_model if saved_mode == "LOCAL" else self.selected_cloud_model if saved_mode == "ONLINE" else None),
+                        persist=False,
+                    )
+            except Exception:
+                pass
+
+    def get_cloud_models(self) -> List[str]:
+        """Return configured non-local (cloud) model IDs from the capability registry."""
+        models = [c.name for c in self.orchestrator.registry.list_models() if not c.is_local]
+        cfg_model = getattr(SETTINGS, "cloud_model", "").strip()
+        if cfg_model and cfg_model != "auto_free" and cfg_model not in models:
+            models.insert(0, cfg_model)
+        return models
+
+    def is_ollama_available(self) -> bool:
+        try:
+            self._get_json("/api/tags")
+            return True
+        except Exception:
+            return False
+
+    def is_cloud_configured(self) -> bool:
+        adapter = self.orchestrator.adapters.get("openai_compatible")
+        return adapter is not None and bool(getattr(adapter, "api_key", ""))
+
+    def set_hud_provider_mode(
+        self,
+        hud_mode: str,
+        selected_model: Optional[str] = None,
+        *,
+        persist: bool = True,
+    ) -> Dict[str, Any]:
+        """Switch HUD provider mode ('LOCAL', 'ONLINE', 'AUTO') and optional model."""
+        mode_up = (hud_mode or "AUTO").strip().upper()
+        if mode_up not in {"LOCAL", "ONLINE", "AUTO"}:
+            mode_up = "AUTO"
+        self.hud_provider_mode = mode_up
+        chosen_model = (selected_model or "").strip()
+
+        if mode_up == "LOCAL":
+            if chosen_model:
+                self.selected_local_model = chosen_model
+                self.orchestrator.hybrid_router.set_mode(
+                    HybridRoutingMode.MANUAL, manual_model=chosen_model, strict_provider=True
+                )
+            else:
+                self.orchestrator.hybrid_router.set_mode(
+                    HybridRoutingMode.OFFLINE_ONLY, manual_model=None, strict_provider=True
+                )
+        elif mode_up == "ONLINE":
+            if chosen_model:
+                self.selected_cloud_model = chosen_model
+                if self.orchestrator.registry.get(chosen_model) is None:
+                    is_free = chosen_model.endswith(":free")
+                    self.orchestrator.registry.register(
+                        ModelCapability(
+                            name=chosen_model,
+                            provider="openai_compatible",
+                            context_window=32768,
+                            tier="heavy",
+                            is_local=False,
+                            cost_per_1k_prompt_usd=0.0 if is_free else 0.002,
+                            cost_per_1k_completion_usd=0.0 if is_free else 0.006,
+                        )
+                    )
+                self.orchestrator.hybrid_router.set_mode(
+                    HybridRoutingMode.MANUAL, manual_model=chosen_model, strict_provider=True
+                )
+            else:
+                self.orchestrator.hybrid_router.set_mode(
+                    HybridRoutingMode.CLOUD_FIRST, manual_model=None, strict_provider=True
+                )
+        else:
+            self.orchestrator.hybrid_router.set_mode(
+                HybridRoutingMode.AUTOMATIC_HYBRID, manual_model=None, strict_provider=False
+            )
+
+        if persist:
+            try:
+                save_model_preferences(
+                    {
+                        "hud_mode": self.hud_provider_mode,
+                        "local_model": self.selected_local_model,
+                        "cloud_model": self.selected_cloud_model,
+                    }
+                )
+            except Exception:
+                pass
+
+        return {
+            "hud_mode": self.hud_provider_mode,
+            "selected_model": chosen_model or (self.selected_local_model if mode_up == "LOCAL" else self.selected_cloud_model),
+            "cloud_configured": self.is_cloud_configured(),
+        }
 
     def _endpoints(self) -> Iterable[str]:
         """Yield the configured local endpoint and an IPv4 loopback fallback."""
@@ -130,52 +284,64 @@ class OllamaBrain:
         model_override: Optional[str] = None,
         system_prompt_addon: Optional[str] = None,
         abort_event: Optional[Any] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        complexity: str = "fast",
+        privacy_sensitive: bool = False,
+        contains_local_memory: bool = False,
+        use_hybrid: bool = False,
     ) -> BrainReply:
         if abort_event and abort_event.is_set():
             return BrainReply("", [])
-        model = model_override or self.model or self.detect_model()
+        self.last_error = None
         sys_prompt = SYSTEM_PROMPT
         if system_prompt_addon:
             sys_prompt = f"{SYSTEM_PROMPT}\n\n[Active Mode Guidance]: {system_prompt_addon}"
         
-        # Enforce 4096 context tokens so Ollama does not reserve 45GB of memory for 256k context
-        payload_data = {
-            "model": model,
-            "stream": False,
-            "messages": [{"role": "system", "content": sys_prompt}, *messages],
-            "tools": TOOL_SCHEMAS,
-            "options": {"num_ctx": 4096},
-        }
-        body = json.dumps(payload_data).encode()
-        endpoint = self.endpoint or SETTINGS.ollama_url
-        request = Request(endpoint + "/api/chat", data=body, headers={"Content-Type": "application/json"})
-        
-        try:
-            if abort_event and abort_event.is_set():
-                return BrainReply("", [])
-            with urlopen(request, timeout=SETTINGS.request_timeout_s) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except (URLError, OSError, TimeoutError) as exc:
-            if abort_event and abort_event.is_set():
-                return BrainReply("", [])
-            # Automatic fallback: if the requested model times out or fails (e.g. 30B model on 8GB GPU),
-            # seamlessly retry with the fast GPU-resident model so the user's request is never blocked.
-            fallback_model = getattr(SETTINGS, "fast_model", "qwen2.5-coder:7b")
-            if model != fallback_model:
-                try:
-                    payload_data["model"] = fallback_model
-                    fallback_body = json.dumps(payload_data).encode()
-                    fallback_req = Request(endpoint + "/api/chat", data=fallback_body, headers={"Content-Type": "application/json"})
-                    with urlopen(fallback_req, timeout=30.0) as response:
-                        payload = json.loads(response.read().decode("utf-8"))
-                except Exception:
-                    raise RuntimeError(f"Ollama request failed for '{model}' ({exc}) and fallback '{fallback_model}' failed.") from exc
-            else:
-                raise RuntimeError(f"Ollama request failed at {endpoint}: {exc}") from exc
+        endpoint = (self.endpoint or SETTINGS.ollama_url).rstrip("/")
+        if "ollama" in self.orchestrator.adapters and isinstance(self.orchestrator.adapters["ollama"], OllamaAdapter):
+            self.orchestrator.adapters["ollama"].base_url = endpoint
 
-        message = payload.get("message", {})
-        content = str(message.get("content", ""))
-        tool_calls = list(message.get("tool_calls", []))
+        full_messages = [{"role": "system", "content": sys_prompt}, *messages]
+        try:
+            if use_hybrid or model_override is None and self.hud_provider_mode in {"ONLINE", "LOCAL"}:
+                resp, decision = self.orchestrator.generate_hybrid(
+                    full_messages,
+                    complexity=complexity,
+                    tools=tools if tools is not None else TOOL_SCHEMAS,
+                    privacy_sensitive=privacy_sensitive,
+                    contains_local_memory=contains_local_memory,
+                    timeout_s=SETTINGS.request_timeout_s,
+                    abort_event=abort_event,
+                )
+                self.last_route_reason = decision.reason
+            else:
+                model = model_override or self.model or self.detect_model()
+                fallback_model = getattr(SETTINGS, "fast_model", "qwen2.5-coder:7b")
+                fallbacks = [fallback_model] if model != fallback_model else []
+                resp = self.orchestrator.generate(
+                    full_messages,
+                    model=model,
+                    fallback_models=fallbacks,
+                    tools=tools if tools is not None else TOOL_SCHEMAS,
+                    timeout_s=SETTINGS.request_timeout_s,
+                    abort_event=abort_event,
+                )
+            self.last_latency_ms = resp.latency_ms
+            self.last_usage_tokens = resp.usage.total_tokens
+            self.last_model = resp.model or self.orchestrator.last_actual_model
+            self.last_provider = resp.provider or self.orchestrator.last_actual_provider or "ollama"
+            self.last_is_local = self.last_provider == "ollama"
+            content = resp.text
+            tool_calls = list(resp.tool_calls)
+        except InterruptedError:
+            return BrainReply("", [])
+        except Exception as exc:
+            if abort_event and abort_event.is_set():
+                return BrainReply("", [])
+            safe_err = redact_secrets(str(exc))
+            self.last_error = safe_err
+            raise RuntimeError(f"Inference failed ({self.hud_provider_mode}): {safe_err}") from exc
+
         if not tool_calls:
             tool_calls = self._parse_text_tool_calls(content)
             if tool_calls:
@@ -191,83 +357,78 @@ class OllamaBrain:
         system_prompt_addon: Optional[str] = None,
         is_casual_chat: bool = True,
         abort_event: Optional[Any] = None,
+        complexity: str = "fast",
+        privacy_sensitive: bool = False,
+        contains_local_memory: bool = False,
+        use_hybrid: bool = False,
     ) -> Iterable[str]:
-        """Stream conversational replies from Ollama, yielding complete sentences for real-time TTS."""
+        """Stream conversational replies from the active provider, yielding complete sentences for real-time TTS."""
         if abort_event and abort_event.is_set():
             return
-        model = model_override or self.model or self.detect_model()
+        self.last_error = None
         sys_prompt = SPOKEN_PERSONA_PROMPT if is_casual_chat else SYSTEM_PROMPT
         if system_prompt_addon:
             sys_prompt = f"{sys_prompt}\n\n[Active Mode Guidance]: {system_prompt_addon}"
 
-        payload_data: Dict[str, Any] = {
-            "model": model,
-            "stream": True,
-            "messages": [{"role": "system", "content": sys_prompt}, *messages],
-            "options": {"num_ctx": 4096},
-        }
-        if not is_casual_chat:
-            payload_data["tools"] = TOOL_SCHEMAS
+        endpoint = (self.endpoint or SETTINGS.ollama_url).rstrip("/")
+        if "ollama" in self.orchestrator.adapters and isinstance(self.orchestrator.adapters["ollama"], OllamaAdapter):
+            self.orchestrator.adapters["ollama"].base_url = endpoint
 
-        body = json.dumps(payload_data).encode()
-        endpoint = self.endpoint or SETTINGS.ollama_url
-        request = Request(endpoint + "/api/chat", data=body, headers={"Content-Type": "application/json"})
-
+        full_messages = [{"role": "system", "content": sys_prompt}, *messages]
         buffer = ""
         delimiter_re = re.compile(r"([.?!]+(?:\s+|\n+|$))")
 
         try:
-            if abort_event and abort_event.is_set():
-                return
-            with urlopen(request, timeout=SETTINGS.request_timeout_s) as response:
-                for line in response:
-                    if abort_event and abort_event.is_set():
-                        try:
-                            response.close()
-                        except Exception:
-                            pass
-                        return
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line.decode("utf-8"))
-                        token = chunk.get("message", {}).get("content", "")
-                        if not token:
-                            continue
-                        buffer += token
-
-                        parts = delimiter_re.split(buffer)
-                        if len(parts) > 1:
-                            # Complete sentence arrived
-                            sentence = "".join(parts[:-1]).strip()
-                            buffer = parts[-1]
-                            cleaned = TextCleaner.clean_for_speech(sentence)
-                            if cleaned:
-                                if abort_event and abort_event.is_set():
-                                    try:
-                                        response.close()
-                                    except Exception:
-                                        pass
-                                    return
-                                yield cleaned
-                    except Exception:
-                        continue
-        except (URLError, OSError, TimeoutError) as exc:
-            if abort_event and abort_event.is_set():
-                return
-            # Fallback to fast model if heavy model was requested
-            fallback_model = getattr(SETTINGS, "fast_model", "qwen2.5-coder:7b")
-            if model != fallback_model:
-                yield from self.stream_chat_sentences(
-                    messages,
-                    model_override=fallback_model,
-                    system_prompt_addon=system_prompt_addon,
-                    is_casual_chat=is_casual_chat,
+            if use_hybrid or (model_override is None and self.hud_provider_mode in {"ONLINE", "LOCAL"}):
+                token_iter, decision = self.orchestrator.stream_hybrid(
+                    full_messages,
+                    complexity=complexity,
+                    privacy_sensitive=privacy_sensitive,
+                    contains_local_memory=contains_local_memory,
+                    timeout_s=SETTINGS.request_timeout_s,
                     abort_event=abort_event,
                 )
-                return
+                self.last_route_reason = decision.reason
             else:
-                yield f"I apologize, sir, but my network link encountered an issue: {exc}"
+                model = model_override or self.model or self.detect_model()
+                fallback_model = getattr(SETTINGS, "fast_model", "qwen2.5-coder:7b")
+                fallbacks = [fallback_model] if model != fallback_model else []
+                token_iter = self.orchestrator.stream(
+                    full_messages,
+                    model=model,
+                    fallback_models=fallbacks,
+                    timeout_s=SETTINGS.request_timeout_s,
+                    abort_event=abort_event,
+                )
+            for token in token_iter:
+                if abort_event and abort_event.is_set():
+                    return
+                if not token:
+                    continue
+                buffer += token
+                parts = delimiter_re.split(buffer)
+                if len(parts) > 1:
+                    sentence = "".join(parts[:-1]).strip()
+                    buffer = parts[-1]
+                    cleaned = TextCleaner.clean_for_speech(sentence)
+                    if cleaned:
+                        if abort_event and abort_event.is_set():
+                            return
+                        yield cleaned
+            if buffer.strip() and not (abort_event and abort_event.is_set()):
+                tail = TextCleaner.clean_for_speech(buffer.strip())
+                if tail:
+                    yield tail
+            self.last_model = self.orchestrator.last_actual_model
+            self.last_provider = self.orchestrator.last_actual_provider or "ollama"
+            self.last_is_local = self.last_provider == "ollama"
+        except Exception as exc:
+            if abort_event and abort_event.is_set():
+                return
+            safe_err = redact_secrets(str(exc))
+            self.last_error = safe_err
+            yield f"I apologize, sir, but the {self.hud_provider_mode} model link encountered an issue: {safe_err}"
+            return
 
         if buffer.strip() and not (abort_event and abort_event.is_set()):
             cleaned = TextCleaner.clean_for_speech(buffer)

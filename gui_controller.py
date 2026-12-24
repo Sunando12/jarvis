@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import tempfile
+import threading
 import time
 import webbrowser
 import winreg
@@ -16,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import quote_plus
 
 from config import SETTINGS
+from core.contracts import ActionResult
 
 try:
     import pyautogui
@@ -37,13 +39,6 @@ except Exception:
     Desktop = None  # type: ignore[assignment]
 
 
-@dataclass
-class ActionResult:
-    ok: bool
-    message: str
-    data: Dict[str, Any]
-
-
 class EmergencyAbort(RuntimeError):
     """Raised when the user presses Escape during a GUI operation."""
 
@@ -56,13 +51,25 @@ class GUIController:
 
     def __init__(self, log: Callable[[str], None] = lambda _: None, confirm: Callable[[str], bool] = lambda _: True) -> None:
         self._log, self._confirm = log, confirm
-        self._abort = False
+        self._abort_event = threading.Event()
         self.sandbox_mode: bool = getattr(SETTINGS, "sandbox_mode", True)
         self._start_menu_cache: dict[str, list[Path]] | None = None
+        self._cache_lock = threading.Lock()
         self._clipboard_cache: str = ""
         if pyautogui:
             pyautogui.PAUSE = 0.08
             pyautogui.FAILSAFE = True
+
+    @property
+    def _abort(self) -> bool:
+        return self._abort_event.is_set()
+
+    @_abort.setter
+    def _abort(self, value: bool) -> None:
+        if value:
+            self._abort_event.set()
+        else:
+            self._abort_event.clear()
 
     def set_sandbox_mode(self, enabled: bool) -> None:
         """Update live sandbox execution guardrail state."""
@@ -70,14 +77,14 @@ class GUIController:
         self._log(f"GUIController: Sandbox mode set to {'ON (Guarded)' if self.sandbox_mode else 'OFF (Unrestricted)'}.")
 
     def abort(self) -> None:
-        self._abort = True
+        self._abort_event.set()
         self._log("Emergency abort armed; subsequent GUI input is blocked.")
 
     def reset_abort(self) -> None:
-        self._abort = False
+        self._abort_event.clear()
 
     def _check_abort(self) -> None:
-        if self._abort:
+        if self._abort_event.is_set():
             raise EmergencyAbort("Stopped by emergency abort.")
 
     def _require_input(self) -> None:
@@ -94,26 +101,28 @@ class GUIController:
         return re.sub(r"[^a-z0-9]", "", value.lower())
 
     def _find_start_menu_matches(self, name: str) -> list[Path]:
-        """Find visible Start Menu shortcuts without a command interpreter."""
+        """Find visible Start Menu shortcuts without a command interpreter (thread-safe)."""
         key = self._normalise_app_name(name)
-        if self._start_menu_cache is None:
-            self._start_menu_cache = {}
-            roots = (
-                Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-                Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-            )
-            for root in roots:
-                if not root.exists():
-                    continue
-                try:
-                    for shortcut in root.rglob("*.lnk"):
-                        self._start_menu_cache.setdefault(self._normalise_app_name(shortcut.stem), []).append(shortcut)
-                except OSError:
-                    continue
-        exact = self._start_menu_cache.get(key, [])
-        if exact:
-            return exact
-        return [item for title, paths in self._start_menu_cache.items() if key in title or title in key for item in paths]
+        with self._cache_lock:
+            if self._start_menu_cache is None:
+                cache: dict[str, list[Path]] = {}
+                roots = (
+                    Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                    Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                )
+                for root in roots:
+                    if not root.exists():
+                        continue
+                    try:
+                        for shortcut in root.rglob("*.lnk"):
+                            cache.setdefault(self._normalise_app_name(shortcut.stem), []).append(shortcut)
+                    except OSError:
+                        continue
+                self._start_menu_cache = cache
+            exact = self._start_menu_cache.get(key, [])
+            if exact:
+                return list(exact)
+            return [item for title, paths in self._start_menu_cache.items() if key in title or title in key for item in paths]
 
     def inspect_active_ui(self) -> ActionResult:
         title = "Unknown"
@@ -225,7 +234,7 @@ class GUIController:
                     return self._result(True, f"Launched Windows app '{name}' ({target}).", target=target)
                 try:
                     import subprocess
-                    subprocess.Popen(f'start "" "{target}"', shell=True)
+                    subprocess.Popen(["explorer.exe", str(target)], shell=False)
                     return self._result(True, f"Launched Windows app '{name}' ({target}).", target=target)
                 except Exception as sub_exc:
                     return self._result(False, f"Failed to open app '{name}' ({target}): {exc} (fallback: {sub_exc})")
@@ -421,10 +430,16 @@ class GUIController:
         try:
             import subprocess
             import sys
-            if path.suffix.lower() == ".py":
-                proc = subprocess.Popen([sys.executable, str(path)], creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            suffix = path.suffix.lower()
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if suffix == ".py":
+                proc = subprocess.Popen([sys.executable, str(path)], creationflags=flags, shell=False)
+            elif suffix in {".bat", ".cmd"}:
+                proc = subprocess.Popen(["cmd.exe", "/c", str(path)], creationflags=flags, shell=False)
+            elif suffix == ".ps1":
+                proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-File", str(path)], creationflags=flags, shell=False)
             else:
-                proc = subprocess.Popen([str(path)], shell=True)
+                return self._result(False, f"Unsupported script extension '{suffix}'. Allowed: .py, .bat, .cmd, .ps1.")
             return self._result(True, f"Launched script '{path.name}' (PID {proc.pid}).", script_path=str(path), pid=proc.pid)
         except Exception as exc:
             return self._result(False, f"Failed to execute script '{path.name}': {exc}")
@@ -654,6 +669,10 @@ class GUIController:
             results = []
             for step in macro.steps:
                 self._check_abort()
+                if self.sandbox_mode and step.action in (self.DANGEROUS_TOOL_NAMES | {"open_command_prompt", "run_script", "flash_firmware"}):
+                    if not self._confirm(f"Macro '{macro.name}' requests high-impact action '{step.action}({step.arguments})'. Proceed?"):
+                        results.append({"action": step.action, "ok": False, "message": "Declined by user."})
+                        break
                 res = self.execute(step.action, step.arguments)
                 results.append({"action": step.action, "ok": res.ok, "message": res.message})
                 if not res.ok and self.sandbox_mode:
@@ -695,6 +714,22 @@ class GUIController:
         query = f"{clean_song} {clean_artist}".strip() if clean_artist else clean_song
         if not query:
             return self._result(False, "Song name cannot be empty.")
+
+        # Prefer Spotify Web API when OAuth tokens are available
+        try:
+            from core.integrations.spotify import SpotifyAuthManager, SpotifyClient
+            auth = SpotifyAuthManager()
+            if auth.has_valid_token():
+                api_res = SpotifyClient(auth).play(query=query)
+                if api_res.ok:
+                    return api_res
+                err_code = (api_res.data or {}).get("error_code")
+                if err_code in {"PREMIUM_REQUIRED", "RATE_LIMITED", "NOT_FOUND"}:
+                    return api_res
+                if err_code == "NO_ACTIVE_DEVICE":
+                    self._log("No active Spotify Web API device; launching desktop client fallback.")
+        except Exception as exc:
+            self._log(f"Spotify Web API unavailable ({exc}); falling back to desktop URI.")
 
         encoded = quote_plus(query)
         uri = f"spotify:search:{encoded}"
@@ -768,13 +803,71 @@ class GUIController:
 
         return self._result(
             True,
-            f"Playing '{query}' on Spotify.",
+            f"Playing '{query}' on Spotify (desktop search URI fallback; authorize Spotify Web API in .env for direct track playback).",
             song=clean_song,
             artist=clean_artist,
             query=query,
             uri=uri,
             focused=focused,
         )
+
+    def spotify_playback(
+        self,
+        action: str = "play",
+        query: str = "",
+        uri: str = "",
+        search_type: str = "track",
+        device_id: Optional[str] = None,
+        volume_percent: Optional[int] = None,
+    ) -> ActionResult:
+        """Control Spotify playback or OAuth authorization via Spotify Web API."""
+        self._check_abort()
+        try:
+            from core.integrations.spotify import SpotifyAuthManager, SpotifyClient
+            auth = SpotifyAuthManager()
+            client = SpotifyClient(auth)
+            act = (action or "play").strip().lower()
+
+            if act == "auth":
+                confirm_cb = self._confirm if self.sandbox_mode else None
+                return auth.build_auth_url(confirm_cb=confirm_cb)
+            if act == "devices":
+                return client.get_devices()
+            if act == "pause":
+                return client.pause(device_id=device_id)
+            if act == "resume":
+                return client.resume(device_id=device_id)
+            if act == "next":
+                return client.next_track(device_id=device_id)
+            if act == "previous":
+                return client.previous_track(device_id=device_id)
+            if act == "volume":
+                if volume_percent is None:
+                    return self._result(False, "volume_percent (0-100) is required for Spotify volume control.")
+                return client.set_volume(volume_percent, device_id=device_id)
+            if act == "play":
+                if not auth.has_valid_token() and query:
+                    return self.play_spotify_song(query)
+                return client.play(query=query or None, uri=uri or None, search_type=search_type, device_id=device_id)
+            return self._result(False, f"Unsupported Spotify action: '{action}'.")
+        except Exception as exc:
+            return self._result(False, f"Spotify playback error: {exc}")
+
+    def spotify_status(self) -> ActionResult:
+        """Return current Spotify playback status and devices."""
+        self._check_abort()
+        try:
+            from core.integrations.spotify import SpotifyAuthManager, SpotifyClient
+            auth = SpotifyAuthManager()
+            if not auth.has_valid_token():
+                return self._result(
+                    False,
+                    "Spotify Web API is not authenticated. Set JARVIS_SPOTIFY_CLIENT_ID and authorize Spotify first.",
+                    requires_auth=True,
+                )
+            return SpotifyClient(auth).get_playback_state()
+        except Exception as exc:
+            return self._result(False, f"Spotify status error: {exc}")
 
     def toggle_dnd(self, enabled: bool) -> ActionResult:
         """Toggle Do-Not-Disturb and silence notification routines."""
@@ -794,15 +887,48 @@ class GUIController:
         except Exception as exc:
             return self._result(False, f"Failed to list plugins: {exc}")
 
-    def analyze_screen(self, prompt: str = "Describe what is visible on this screen") -> ActionResult:
+    def analyze_screen(
+        self,
+        prompt: str = "Describe what is visible on this screen",
+        monitor_index: Optional[int] = None,
+        window_title: Optional[str] = None,
+    ) -> ActionResult:
         """Capture and visually analyze the current screen."""
         self._check_abort()
         try:
             from vision.screen_analyzer import get_screen_analyzer
             analyzer = get_screen_analyzer()
-            return analyzer.analyze_screen(prompt=prompt)
+            confirm_cb = self._confirm if self.sandbox_mode else None
+            return analyzer.analyze_screen(
+                prompt=prompt,
+                monitor_index=monitor_index,
+                window_title=window_title,
+                require_consent=self.sandbox_mode,
+                confirm_cb=confirm_cb,
+            )
         except Exception as exc:
             return self._result(False, f"Screen analysis error: {exc}")
+
+    def capture_screenshot(
+        self,
+        save_path: Optional[str] = None,
+        monitor_index: Optional[int] = None,
+        window_title: Optional[str] = None,
+    ) -> ActionResult:
+        """Capture a screenshot of primary monitor, selected monitor, or window."""
+        self._check_abort()
+        try:
+            from vision.screen_analyzer import get_screen_analyzer
+            confirm_cb = self._confirm if self.sandbox_mode else None
+            return get_screen_analyzer().capture_screenshot(
+                save_path=save_path,
+                monitor_index=monitor_index,
+                window_title=window_title,
+                require_consent=self.sandbox_mode,
+                confirm_cb=confirm_cb,
+            )
+        except Exception as exc:
+            return self._result(False, f"Screenshot capture error: {exc}")
 
     def list_serial_ports(self) -> ActionResult:
         """Scan and list all active COM/serial ports."""
@@ -823,6 +949,66 @@ class GUIController:
             return lab.lookup_pinout(board_or_chip)
         except Exception as exc:
             return self._result(False, f"Pinout lookup error: {exc}")
+
+    def explain_protocol(self, protocol: str) -> ActionResult:
+        """Explain embedded bus/peripheral protocol fundamentals."""
+        self._check_abort()
+        try:
+            from hardware_lab.embedded_tools import get_hardware_lab
+            return get_hardware_lab().explain_protocol(protocol)
+        except Exception as exc:
+            return self._result(False, f"Protocol guide error: {exc}")
+
+    def analyze_firmware(self, firmware_path: str) -> ActionResult:
+        """Analyze firmware binary or embedded C/C++ source file."""
+        self._check_abort()
+        try:
+            from hardware_lab.embedded_tools import get_hardware_lab
+            return get_hardware_lab().analyze_firmware(firmware_path)
+        except Exception as exc:
+            return self._result(False, f"Firmware analysis error: {exc}")
+
+    def read_serial_snapshot(self, port: str, baud: int = 115200, duration_s: float = 1.5, max_lines: int = 50) -> ActionResult:
+        """Read bounded serial lines from a COM port."""
+        self._check_abort()
+        try:
+            from hardware_lab.embedded_tools import get_hardware_lab
+            return get_hardware_lab().read_serial_snapshot(port, baud=baud, duration_s=duration_s, max_lines=max_lines)
+        except Exception as exc:
+            return self._result(False, f"Serial monitor error: {exc}")
+
+    def create_hardware_workspace(self, name: str, board: str = "esp32") -> ActionResult:
+        """Create an embedded project workspace."""
+        self._check_abort()
+        try:
+            from hardware_lab.embedded_tools import get_hardware_lab
+            return get_hardware_lab().create_project_workspace(name, board=board)
+        except Exception as exc:
+            return self._result(False, f"Workspace creation error: {exc}")
+
+    def flash_firmware(
+        self,
+        port: str,
+        firmware_path: str,
+        chip: str = "esp32",
+        baud: int = 115200,
+        dry_run: bool = True,
+    ) -> ActionResult:
+        """Flash firmware to a microcontroller with confirmation guard."""
+        self._check_abort()
+        try:
+            from hardware_lab.embedded_tools import get_hardware_lab
+            confirm_cb = self._confirm if self.sandbox_mode else None
+            return get_hardware_lab().flash_firmware(
+                port=port,
+                firmware_path=firmware_path,
+                chip=chip,
+                baud=baud,
+                dry_run=dry_run,
+                confirm_cb=confirm_cb,
+            )
+        except Exception as exc:
+            return self._result(False, f"Firmware flash error: {exc}")
 
     def get_repo_status(self, repo_path: str = ".") -> ActionResult:
         """Check Git status and uncommitted changes for a repository."""

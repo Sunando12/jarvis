@@ -24,10 +24,13 @@ class TestActiveContext(unittest.TestCase):
 
     def test_router_active_context(self) -> None:
         router = IntentRouter()
-        for phrase in ["what am i doing", "active context", "current context", "what is on my screen"]:
+        for phrase in ["what am i doing", "active context", "current context"]:
             res = router.route(phrase)
             self.assertEqual(res.name, "get_active_context", f"Failed for phrase: '{phrase}'")
             self.assertEqual(res.tool, "get_active_context")
+        screen_res = router.route("what is on my screen")
+        self.assertEqual(screen_res.name, "analyze_screen")
+        self.assertEqual(screen_res.tool, "analyze_screen")
 
 
 class TestSpotifyAndMedia(unittest.TestCase):

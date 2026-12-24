@@ -34,7 +34,9 @@ class JarvisHUD:
         self._on_text: Callable[[str], None] | None = None
         self._on_voice_toggle: Callable[[], None] | None = None
         self._on_sandbox_toggle: Callable[[], None] | None = None
+        self._on_model_switch: Callable[[str, str | None], None] | None = None
         self.sandbox_enabled = tk.BooleanVar(value=True)
+        self.ai_status = tk.StringVar(value="AI: AUTO")
 
         self._btn_frame = tk.Frame(self.root, bg="#07111d")
         self._btn_frame.pack(pady=(0, 8))
@@ -61,6 +63,15 @@ class JarvisHUD:
 
     def set_sandbox_handler(self, callback: Callable[[], None]) -> None:
         self._on_sandbox_toggle = callback
+
+    def set_model_switch_handler(self, callback: Callable[[str, str | None], None]) -> None:
+        self._on_model_switch = callback
+
+    def post_ai_status(self, status_tag: str, model_name: str, provider: str, detail: str = "") -> None:
+        self.events.put(("status_ai", f"{status_tag}: {model_name} ({provider})"))
+
+    def update_model_choices(self, local_models: list[str], cloud_models: list[str], current_mode: str, current_model: str = "") -> None:
+        self.events.put(("status_ai", f"{current_mode}: {current_model or 'auto'}"))
 
     def set_sandbox_enabled(self, enabled: bool) -> None:
         self.events.put(("sandbox", "1" if enabled else "0"))
@@ -117,6 +128,7 @@ class JarvisHUD:
             kind, value = self.events.get_nowait()
             if kind == "status": self.status.set(value)
             elif kind == "context": self.context.set(value)
+            elif kind == "status_ai": self.ai_status.set(value)
             elif kind == "sandbox":
                 is_on = (value == "1")
                 self.sandbox_enabled.set(is_on)

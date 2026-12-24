@@ -121,9 +121,45 @@ class IntentRouter:
         if re.search(r"\b(?:give me a\s+)?(?:morning\s+|session\s+)?briefing\b|\bstatus briefing\b|\bbrief me\b", normalized):
             return RoutedIntent("session_briefing", 0.98)
 
-        # ── Active Context & Screen Analysis ────────────────────────────
-        if re.search(r"\b(?:what am i doing|current context|active context|what(?:'s| is) on (?:my\s+)?screen|analyze context)\b", normalized):
+        # ── Active Context ──────────────────────────────────────────────
+        if re.search(r"\b(?:what am i doing|current context|active context|analyze context)\b", normalized):
             return RoutedIntent("get_active_context", 0.98, "get_active_context", {})
+
+        # ── Vision & Screen Capture / Analysis ─────────────────────────
+        if re.search(r"\b(?:take|capture|grab|save)\s+(?:a\s+)?screenshot\b|^screenshot$", normalized):
+            return RoutedIntent("capture_screenshot", 0.98, "capture_screenshot", {})
+
+        if re.search(
+            r"\b(?:analyze\s+(?:(?:the|my)\s+)?screen|what(?:'s|\s+is)\s+(?:visible\s+)?on\s+(?:the|my)\s+screen|"
+            r"inspect\s+(?:(?:the|my)\s+)?screen|read\s+(?:(?:the|my)\s+)?screen|look\s+at\s+(?:the|my)\s+screen|"
+            r"describe\s+(?:the|my)\s+screen|see\s+my\s+screen)\b",
+            normalized,
+        ):
+            return RoutedIntent("analyze_screen", 0.98, "analyze_screen", {"prompt": normalized})
+
+        # ── Spotify Web API Status & Controls (before media_control) ────
+        if re.search(r"\b(?:what(?:'s|\s+is)\s+playing\s+on\s+spotify|spotify\s+status|current\s+spotify\s+(?:track|song))\b", normalized):
+            return RoutedIntent("spotify_status", 0.98, "spotify_status", {})
+        if re.search(r"\b(?:authorize|connect|login\s+to)\s+spotify\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "auth"})
+        if re.search(r"\bspotify\s+devices\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "devices"})
+        if re.search(r"\bpause\s+spotify\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "pause"})
+        if re.search(r"\bresume\s+spotify\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "resume"})
+        if re.search(r"\b(?:next|skip)\s+(?:track\s+|song\s+)?on\s+spotify\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "next"})
+        if re.search(r"\b(?:previous|prev|back)\s+(?:track\s+|song\s+)?on\s+spotify\b", normalized):
+            return RoutedIntent("spotify_playback", 0.98, "spotify_playback", {"action": "previous"})
+        sp_vol = re.search(r"\bspotify\s+volume\s+(?:to\s+)?(\d{1,3})\b", normalized)
+        if sp_vol:
+            return RoutedIntent(
+                "spotify_playback",
+                0.98,
+                "spotify_playback",
+                {"action": "volume", "volume_percent": max(0, min(100, int(sp_vol.group(1))))},
+            )
 
         # ── Knowledge Base & Notes Search ───────────────────────────────
         kb_search = re.search(r"\b(?:search|find in)\s+(?:notes|knowledge base|knowledge|project|docs?|codebase)\s+(?:for\s+)?(.+)", normalized)
@@ -195,6 +231,29 @@ class IntentRouter:
             return RoutedIntent("identity_query", 0.98)
         if re.search(r"\b(thank you|thanks|thanks jarvis)\b", normalized):
             return RoutedIntent("gratitude", 0.98)
+
+        # ── Hybrid AI Routing Mode Toggles & Queries ───────────────────
+        if re.search(r"\b(hybrid status|routing mode|which ai provider|cloud or local)\b", normalized):
+            return RoutedIntent("query_hybrid_mode", 0.96)
+        hybrid_m = re.search(
+            r"\b(?:switch to|set|use|enable)\s+(local[- ]first|cloud[- ]first|automatic[- ]hybrid|offline[- ]only)\b",
+            normalized,
+        )
+        if hybrid_m:
+            raw_m = hybrid_m.group(1).replace("-", "_").replace(" ", "_")
+            return RoutedIntent("set_hybrid_mode", 0.98, arguments={"mode": raw_m})
+
+        # ── Research & Evidence Synthesis ───────────────────────────────
+        research_m = re.search(r"\b(?:research|investigate|deep dive into)\s+(.+)$", normalized)
+        if research_m:
+            return RoutedIntent("research", 0.97, arguments={"query": research_m.group(1).strip()})
+
+        # ── Multi-step compound commands -> llm_planner ─────────────────
+        if re.search(r"\b(?:and\s+then|then)\b", normalized) or (
+            " and " in normalized
+            and len(re.findall(r"\b(open|launch|take|capture|check|search|analyze|play|pause|close|run|inspect)\b", normalized)) >= 2
+        ):
+            return RoutedIntent("llm_planner", 0.90)
 
         # ── Known website aliases ───────────────────────────────────────
         for alias in SETTINGS.website_aliases:
@@ -268,10 +327,6 @@ class IntentRouter:
         if re.search(r"\b(ram|memory|ddr5)\s*(usage|status|amount|percent|free|available)?\b|\bhow much (?:ram|memory)\b", normalized):
             return RoutedIntent("system_info", 0.98, "system_info", {"include_battery": False, "target": "ram"})
 
-        # ── Vision & Screen Analysis ───────────────────────────────────
-        if re.search(r"\b(analyze\s+screen|what(?:'s|\s+is)\s+on\s+(?:the|my)\s+screen|inspect\s+screen|read\s+screen|look\s+at\s+(?:the|my)\s+screen)\b", normalized):
-            return RoutedIntent("analyze_screen", 0.98, "analyze_screen", {"prompt": "Describe what is visible on this screen"})
-
         # ── Hardware Lab & Serial / Pinout ─────────────────────────────
         if re.search(r"\b(list\s+serial\s+ports|list\s+com\s+ports|scan\s+com\s+ports|check\s+serial|show\s+serial\s+ports)\b", normalized):
             return RoutedIntent("list_serial_ports", 0.98, "list_serial_ports", {})
@@ -292,8 +347,21 @@ class IntentRouter:
             target = "battery" if "battery" in normalized else "all"
             return RoutedIntent("system_info", 0.98, "system_info", {"include_battery": True, "target": target})
 
-        # ── Explicit GUI action keywords (require planner + tool execution) ──
-        if re.search(r"\b(click|press|type|delete|close window|minimize|maximize|snap|inspect ui)\b", normalized):
+        # ── Ambiguous bare commands (ask clarification instead of guessing) ──
+        if normalized in {"open", "launch", "search", "find", "check", "run", "analyze", "capture", "play something", "open something"}:
+            return RoutedIntent(
+                "clarify",
+                0.95,
+                arguments={"prompt": f"Could you clarify what you want me to {normalized}?"},
+            )
+
+        # ── Explicit GUI / Desktop action keywords (require planner + tool execution) ──
+        if re.search(
+            r"\b(click|press|type|delete|close window|minimize|maximize|snap|inspect ui|"
+            r"screenshot|screen|spotify|volume|clipboard|open|launch|start|play|pause|stop|skip|"
+            r"search|find|check|scan|run|execute|inspect|analyze|capture|flash|connect|toggle|adjust|show me|list)\b",
+            normalized,
+        ):
             return RoutedIntent("llm_planner", 0.85)
 
         # ── Explicit coding keywords (require heavy coding planner) ──

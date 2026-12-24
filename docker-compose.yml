@@ -1,0 +1,16 @@
+services:
+  jarvis-cloud:
+    build: .
+    container_name: jarvis-cloud-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.cloud
+    volumes:
+      - jarvis_cloud_data:/data
+      - jarvis_cloud_logs:/app/logs
+    restart: unless-stopped
+
+volumes:
+  jarvis_cloud_data:
+  jarvis_cloud_logs:

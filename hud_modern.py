@@ -19,7 +19,8 @@ import sys
 import time
 import tkinter as tk
 from tkinter import font as tkfont
-from typing import Callable, Optional
+from tkinter import ttk
+from typing import Callable, List, Optional
 
 # Ensure Windows Tkinter deterministically locates standard tcl/tk runtime files
 _tcl_dir = os.path.join(sys.prefix, "tcl", "tcl8.6")
@@ -133,6 +134,13 @@ class JarvisHUD:
         self._on_voice_toggle: Callable[[], None] | None = None
         self._on_sandbox_toggle: Callable[[], None] | None = None
         self._on_stop: Callable[[], None] | None = None
+        self._on_model_switch: Callable[[str, Optional[str]], None] | None = None
+        self._ai_mode_var = tk.StringVar(value="AUTO")
+        self._ai_status_var = tk.StringVar(value="AUTO")
+        self._ai_model_var = tk.StringVar(value="Auto (HybridRouter)")
+        self._ai_active_var = tk.StringVar(value="Active: detecting…")
+        self._local_models_cache: List[str] = []
+        self._cloud_models_cache: List[str] = []
         self._log_lines: list[str] = []
         self._actions: list[tuple[str, str, str]] = []  # (time, stage, detail)
         self._log_panel_visible = False
@@ -201,6 +209,56 @@ class JarvisHUD:
         self._lbl_status = tk.Label(self._status_pill, textvariable=self.status,
                                     fg=_C["amber"], bg=_C["panel"], font=self._fn_value, padx=8)
         self._lbl_status.pack()
+
+        # ── Visible AI Provider & Model Selector Strip ───────────────────
+        self._ai_bar = tk.Frame(self.root, bg=_C["panel_inner"], height=34,
+                                highlightbackground=_C["panel_edge"], highlightthickness=1)
+        self._ai_bar.pack(fill="x", side="top", padx=6, pady=(0, 2))
+        self._ai_bar.pack_propagate(False)
+
+        tk.Label(self._ai_bar, text="AI PROVIDER:", fg=_C["cyan_dim"], bg=_C["panel_inner"],
+                 font=self._fn_small, padx=8).pack(side="left")
+
+        self._btn_ai_local = tk.Button(
+            self._ai_bar, text="LOCAL", command=lambda: self._select_ai_mode("LOCAL"),
+            bg=_C["panel"], fg=_C["text_dim"], relief="flat", font=self._fn_small,
+            padx=8, pady=2, cursor="hand2", highlightbackground=_C["panel_edge"], highlightthickness=1)
+        self._btn_ai_local.pack(side="left", padx=2, pady=4)
+
+        self._btn_ai_online = tk.Button(
+            self._ai_bar, text="ONLINE", command=lambda: self._select_ai_mode("ONLINE"),
+            bg=_C["panel"], fg=_C["text_dim"], relief="flat", font=self._fn_small,
+            padx=8, pady=2, cursor="hand2", highlightbackground=_C["panel_edge"], highlightthickness=1)
+        self._btn_ai_online.pack(side="left", padx=2, pady=4)
+
+        self._btn_ai_auto = tk.Button(
+            self._ai_bar, text="AUTO", command=lambda: self._select_ai_mode("AUTO"),
+            bg="#0e3a4c", fg=_C["cyan_glow"], relief="flat", font=self._fn_small,
+            padx=8, pady=2, cursor="hand2", highlightbackground=_C["cyan"], highlightthickness=1)
+        self._btn_ai_auto.pack(side="left", padx=(2, 8), pady=4)
+
+        try:
+            style = ttk.Style()
+            style.configure("Jarvis.TCombobox", fieldbackground=_C["panel"], background=_C["panel"], foreground=_C["cyan"])
+        except Exception:
+            pass
+        self._model_combo = ttk.Combobox(
+            self._ai_bar, textvariable=self._ai_model_var, state="readonly",
+            width=28, font=self._fn_small, style="Jarvis.TCombobox",
+        )
+        self._model_combo["values"] = ["Auto (HybridRouter)"]
+        self._model_combo.pack(side="left", padx=4, pady=5)
+        self._model_combo.bind("<<ComboboxSelected>>", self._on_combo_model_selected)
+
+        self._ai_status_pill = tk.Frame(self._ai_bar, bg=_C["panel"], highlightbackground=_C["cyan_dim"], highlightthickness=1)
+        self._ai_status_pill.pack(side="left", padx=6, pady=4)
+        self._lbl_ai_status = tk.Label(self._ai_status_pill, textvariable=self._ai_status_var,
+                                       fg=_C["cyan"], bg=_C["panel"], font=self._fn_value, padx=8)
+        self._lbl_ai_status.pack()
+
+        self._lbl_ai_active = tk.Label(self._ai_bar, textvariable=self._ai_active_var,
+                                       fg=_C["text_dim"], bg=_C["panel_inner"], font=self._fn_small, padx=6)
+        self._lbl_ai_active.pack(side="left", fill="x", expand=True)
 
         # ── Main area: Left panel | Central Core | Right panel ──────────
         self._body = tk.Frame(self.root, bg=_C["bg"])
@@ -520,6 +578,85 @@ class JarvisHUD:
     def post_mode(self, mode: str) -> None:
         self.events.put(("mode", mode))
 
+    def set_model_switch_handler(self, callback: Callable[[str, Optional[str]], None]) -> None:
+        self._on_model_switch = callback
+
+    def post_ai_status(self, status_tag: str, model_name: str, provider: str, detail: str = "") -> None:
+        import json
+        self.events.put((
+            "ai_status",
+            json.dumps({
+                "status": status_tag,
+                "model": model_name,
+                "provider": provider,
+                "detail": detail,
+            }),
+        ))
+
+    def update_model_choices(
+        self,
+        local_models: List[str],
+        cloud_models: List[str],
+        current_mode: str,
+        current_model: str = "",
+    ) -> None:
+        import json
+        self.events.put((
+            "model_choices",
+            json.dumps({
+                "local": list(local_models),
+                "cloud": list(cloud_models),
+                "mode": current_mode,
+                "current_model": current_model,
+            }),
+        ))
+
+    def _select_ai_mode(self, mode: str) -> None:
+        mode_up = mode.upper()
+        self._ai_mode_var.set(mode_up)
+        self._refresh_ai_buttons(mode_up)
+        chosen: Optional[str] = None
+        if mode_up == "LOCAL":
+            self._model_combo["values"] = self._local_models_cache or ["(no local models detected)"]
+            chosen = self._local_models_cache[0] if self._local_models_cache else None
+            self._ai_model_var.set(chosen or "(no local models detected)")
+        elif mode_up == "ONLINE":
+            self._model_combo["values"] = self._cloud_models_cache or ["(configure OpenRouter model)"]
+            chosen = self._cloud_models_cache[0] if self._cloud_models_cache else None
+            self._ai_model_var.set(chosen or "(configure OpenRouter model)")
+        else:
+            self._model_combo["values"] = ["Auto (HybridRouter)"] + self._local_models_cache + self._cloud_models_cache
+            self._ai_model_var.set("Auto (HybridRouter)")
+        if self._on_model_switch:
+            self._on_model_switch(mode_up, chosen)
+
+    def _on_combo_model_selected(self, _event: object = None) -> None:
+        val = self._ai_model_var.get().strip()
+        if not val or val.startswith("("):
+            return
+        if val == "Auto (HybridRouter)":
+            self._select_ai_mode("AUTO")
+            return
+        mode_up = self._ai_mode_var.get().upper()
+        if mode_up == "AUTO":
+            mode_up = "ONLINE" if val in self._cloud_models_cache else "LOCAL"
+            self._ai_mode_var.set(mode_up)
+            self._refresh_ai_buttons(mode_up)
+        if self._on_model_switch:
+            self._on_model_switch(mode_up, val)
+
+    def _refresh_ai_buttons(self, mode_up: str) -> None:
+        mapping = {
+            "LOCAL": self._btn_ai_local,
+            "ONLINE": self._btn_ai_online,
+            "AUTO": self._btn_ai_auto,
+        }
+        for key, btn in mapping.items():
+            if key == mode_up:
+                btn.configure(bg="#0e3a4c", fg=_C["cyan_glow"], highlightbackground=_C["cyan"])
+            else:
+                btn.configure(bg=_C["panel"], fg=_C["text_dim"], highlightbackground=_C["panel_edge"])
+
     def post_model_health(self, snapshot: dict) -> None:
         """Post a model health snapshot dictionary into the HUD event stream."""
         import json
@@ -669,6 +806,52 @@ class JarvisHUD:
                     pass
             elif kind == "boot_complete":
                 self._boot_complete = True
+            elif kind == "ai_status":
+                try:
+                    import json
+                    info = json.loads(value)
+                    tag = str(info.get("status", "AUTO")).upper()
+                    model = str(info.get("model", "—"))
+                    prov = str(info.get("provider", ""))
+                    detail = str(info.get("detail", ""))
+                    self._ai_status_var.set(tag)
+                    col_map = {
+                        "LOCAL": _C["green"],
+                        "ONLINE": _C["amber"],
+                        "AUTO": _C["cyan"],
+                        "OFFLINE": "#ff9f43",
+                        "ERROR": _C["red"],
+                    }
+                    col = col_map.get(tag, _C["cyan"])
+                    self._lbl_ai_status.configure(fg=col)
+                    self._ai_status_pill.configure(highlightbackground=col)
+                    active_txt = f"Active: {model}" + (f" ({prov})" if prov else "") + (f" — {detail}" if detail else "")
+                    self._ai_active_var.set(active_txt[:72])
+                except Exception:
+                    pass
+            elif kind == "model_choices":
+                try:
+                    import json
+                    info = json.loads(value)
+                    self._local_models_cache = list(info.get("local") or [])
+                    self._cloud_models_cache = list(info.get("cloud") or [])
+                    mode_up = str(info.get("mode", "AUTO")).upper()
+                    cur_model = str(info.get("current_model") or "")
+                    self._ai_mode_var.set(mode_up)
+                    self._refresh_ai_buttons(mode_up)
+                    if mode_up == "LOCAL":
+                        vals = self._local_models_cache or ["(no local models detected)"]
+                        self._model_combo["values"] = vals
+                        self._ai_model_var.set(cur_model if cur_model in vals else vals[0])
+                    elif mode_up == "ONLINE":
+                        vals = self._cloud_models_cache or ["(configure OpenRouter model)"]
+                        self._model_combo["values"] = vals
+                        self._ai_model_var.set(cur_model if cur_model in vals else vals[0])
+                    else:
+                        self._model_combo["values"] = ["Auto (HybridRouter)"] + self._local_models_cache + self._cloud_models_cache
+                        self._ai_model_var.set("Auto (HybridRouter)")
+                except Exception:
+                    pass
 
         # Update clock + uptime
         self._lbl_time.configure(text=time.strftime("%H:%M:%S"))

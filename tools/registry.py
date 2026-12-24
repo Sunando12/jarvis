@@ -20,6 +20,8 @@ from tools.schemas import (
     OpenFileOrFolderArgs,
     OpenSpotifySearchArgs,
     PlaySpotifySongArgs,
+    SpotifyPlaybackArgs,
+    SpotifyStatusArgs,
     OpenWebsiteArgs,
     PressShortcutArgs,
     RunMacroArgs,
@@ -29,8 +31,14 @@ from tools.schemas import (
     SetClipboardArgs,
     SubmitFocusedFormArgs,
     AnalyzeScreenArgs,
+    CaptureScreenshotArgs,
+    AnalyzeFirmwareArgs,
+    CreateHardwareWorkspaceArgs,
+    ExplainProtocolArgs,
+    FlashFirmwareArgs,
     ListSerialPortsArgs,
     LookupPinoutArgs,
+    ReadSerialSnapshotArgs,
     GetRepoStatusArgs,
     SystemInfoArgs,
     ToggleDndArgs,
@@ -48,6 +56,10 @@ class ToolRegistry:
         "delete_focused_item",
         "submit_focused_form",
         "run_script",
+        "open_command_prompt",
+        "flash_firmware",
+        "type_in_focused_app",
+        "press_shortcut",
     }
 
     def __init__(self) -> None:
@@ -74,20 +86,56 @@ class ToolRegistry:
             "run_macro": RunMacroArgs,
             "open_spotify_search": OpenSpotifySearchArgs,
             "play_spotify_song": PlaySpotifySongArgs,
+            "spotify_playback": SpotifyPlaybackArgs,
+            "spotify_status": SpotifyStatusArgs,
             "toggle_dnd": ToggleDndArgs,
             "list_plugins": ListPluginsArgs,
             "close_window": CloseWindowArgs,
             "delete_focused_item": DeleteFocusedItemArgs,
             "submit_focused_form": SubmitFocusedFormArgs,
             "analyze_screen": AnalyzeScreenArgs,
+            "capture_screenshot": CaptureScreenshotArgs,
             "list_serial_ports": ListSerialPortsArgs,
             "lookup_pinout": LookupPinoutArgs,
+            "explain_protocol": ExplainProtocolArgs,
+            "analyze_firmware": AnalyzeFirmwareArgs,
+            "read_serial_snapshot": ReadSerialSnapshotArgs,
+            "create_hardware_workspace": CreateHardwareWorkspaceArgs,
+            "flash_firmware": FlashFirmwareArgs,
             "get_repo_status": GetRepoStatusArgs,
         }
 
     def is_known_tool(self, name: str) -> bool:
         """Check if tool name is registered."""
         return name in self._schema_map
+
+    def list_tools(self) -> list[str]:
+        """Return sorted list of registered tool names."""
+        return sorted(self._schema_map.keys())
+
+    def get_ollama_tool_schemas(self, allowed_tools: Optional[set[str]] = None) -> list[Dict[str, Any]]:
+        """Export registered tools in Ollama/OpenAI function-calling JSON schema format."""
+        schemas: list[Dict[str, Any]] = []
+        for name, model_cls in self._schema_map.items():
+            if allowed_tools is not None and name not in allowed_tools:
+                continue
+            raw_schema = model_cls.model_json_schema()
+            props = raw_schema.get("properties", {})
+            required = raw_schema.get("required", [])
+            doc = (model_cls.__doc__ or f"Execute {name}.").strip().splitlines()[0]
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": doc,
+                    "parameters": {
+                        "type": "object",
+                        "properties": props,
+                        **({"required": required} if required else {}),
+                    },
+                },
+            })
+        return schemas
 
     def register_tool(self, name: str, schema_cls: Type[BaseModel], is_high_impact: bool = False) -> None:
         """Dynamically register an external or plugin tool schema."""

@@ -34,7 +34,8 @@ class TTSEngine:
         self._kokoro_voices_path = kokoro_voices_path
 
         self._speech_queue: queue.Queue[str] = queue.Queue()
-        self._muted = False
+        self._muted_event = threading.Event()
+        self._mute_lock = threading.Lock()
         self._speaking = threading.Event()
         self._stop_event = threading.Event()
         self._backend_name = "initializing"
@@ -50,6 +51,17 @@ class TTSEngine:
     @property
     def backend_name(self) -> str:
         return self._backend_name
+
+    @property
+    def _muted(self) -> bool:
+        return self._muted_event.is_set()
+
+    @_muted.setter
+    def _muted(self, value: bool) -> None:
+        if value:
+            self._muted_event.set()
+        else:
+            self._muted_event.clear()
 
     def is_speaking(self) -> bool:
         return self._speaking.is_set()
@@ -125,10 +137,13 @@ class TTSEngine:
         self._speaking.clear()
 
     def toggle_mute(self) -> bool:
-        self._muted = not self._muted
-        if self._muted:
-            self.interrupt()
-        return self._muted
+        with self._mute_lock:
+            if self._muted_event.is_set():
+                self._muted_event.clear()
+                return False
+            self._muted_event.set()
+        self.interrupt()
+        return True
 
     def _init_backends(self) -> None:
         """Initialize TTS backends with graceful hierarchical fallback."""

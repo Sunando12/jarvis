@@ -50,7 +50,7 @@ class MacroEngine:
             name="syscheck",
             description="Run full hardware telemetry inspection across CPU, RAM, and GPU",
             steps=[
-                ("get_system_telemetry", {}),
+                ("system_info", {}),
             ],
         )
         self.register(
@@ -95,6 +95,7 @@ class MacroEngine:
 
         t = threading.Timer(delay_seconds, _on_time)
         t.daemon = True
+        self._active_timers = [tm for tm in self._active_timers if tm.is_alive()]
         self._active_timers.append(t)
         t.start()
         return t

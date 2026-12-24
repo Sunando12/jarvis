@@ -7,7 +7,8 @@ import json
 import sys
 import time
 from datetime import datetime
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from audio_io import AudioIO
 from config import SETTINGS
@@ -26,7 +27,11 @@ from emotion.persona_adapter import PersonaAdapter
 from watchdog import AssistantWatchdog
 from core.planner import TaskPlanner
 from core.grounding import GroundingVerifier
-from core.telemetry import StageProfiler
+from core.telemetry import ErrorCategory, StageProfiler, classify_error
+from core.security import SecurityAuditLog, SecurityPolicyEngine
+from core.runtime import AgentRole, AgentRuntime, TaskContext, TaskHandle, TaskSpec
+from core.agents import AgentDispatcher
+from core.research import ResearchEngine
 
 # Theme-aware HUD selection: "modern" dashboard or "classic" compact HUD.
 if SETTINGS.hud_theme == "modern":
@@ -53,6 +58,7 @@ class Jarvis:
         )
         self.gui = GUIController(self.hud.post_log, self._confirm_action)
         self.brain = OllamaBrain()
+        self.brain.orchestrator.hybrid_router.cloud_consent_cb = self._confirm_action
         self.memory = LocalMemory(SETTINGS.memory_database)
         self.router = IntentRouter()
         self.modes = ModeManager(initial_mode=SETTINGS.active_mode)
@@ -99,6 +105,23 @@ class Jarvis:
         else:
             self.sandbox_mode = getattr(SETTINGS, "sandbox_mode", True)
         self.gui.set_sandbox_mode(self.sandbox_mode)
+        self.security = SecurityPolicyEngine(
+            sandbox_mode=self.sandbox_mode,
+            audit_log=SecurityAuditLog(),
+            workspace_root=Path(__file__).resolve().parent,
+        )
+        self.runtime = AgentRuntime(max_workers=4, memory_store=self.memory)
+        self.runtime.start()
+        self.research_engine = ResearchEngine()
+        self.research_engine.attach_memory_provider(self.memory)
+        self.agent_dispatcher = AgentDispatcher(
+            runtime=self.runtime,
+            security_policy=self.security,
+            confirm_cb=self._confirm_action,
+            gui_executor=self.gui.execute,
+            research_engine=self.research_engine,
+            tool_registry=self.tool_registry,
+        )
 
         self.hud.set_text_handler(self.submit)
         self.hud.set_voice_handler(self.toggle_voice)
@@ -106,6 +129,12 @@ class Jarvis:
             self.hud.set_stop_handler(self.abort)
         if hasattr(self.hud, "set_sandbox_handler"):
             self.hud.set_sandbox_handler(self.toggle_sandbox)
+        if hasattr(self.hud, "set_model_switch_handler"):
+            self.hud.set_model_switch_handler(self._on_hud_model_switch)
+        try:
+            self.brain.orchestrator.hybrid_router.cloud_consent_cb = self._confirm_action
+        except Exception:
+            pass
         if hasattr(self.hud, "set_sandbox_enabled"):
             self.hud.set_sandbox_enabled(self.sandbox_mode)
         if hasattr(self.hud, "post_mode"):
@@ -127,9 +156,31 @@ class Jarvis:
                 intent_router=self.router,
             )
             self.logger.info(f"Loaded {plugin_count} dynamic plugin(s) from plugins/ directory.")
+            pw_plugin = self.plugin_manager.get_plugin("Playwright")
+            if pw_plugin is not None:
+                self.research_engine.attach_playwright_provider(pw_plugin)
         except Exception as exc:
             self.plugin_manager = None
             self.logger.warning(f"Plugin discovery error: {exc}")
+
+        # Hardened MCP Client Bridge initialization
+        try:
+            from mcp_client.bridge import MCPClientBridge
+            self.mcp_bridge = MCPClientBridge(
+                config_path=getattr(SETTINGS, "mcp_config_file", Path("data/mcp_servers.json")),
+                log_callback=self.hud.post_log,
+            )
+            mcp_servers = self.mcp_bridge.load_servers_from_config()
+            if mcp_servers > 0:
+                mcp_tools = self.mcp_bridge.register_tools_into_registry(
+                    self.tool_registry,
+                    self.gui,
+                    security_policy=self.security,
+                )
+                self.logger.info(f"Connected {mcp_servers} MCP server(s), registered {len(mcp_tools)} tool(s).")
+        except Exception as exc:
+            self.mcp_bridge = None
+            self.logger.warning(f"MCP Bridge initialization notice: {exc}")
 
         self._install_hotkeys()
 
@@ -156,9 +207,23 @@ class Jarvis:
             except Exception:
                 pass
         try:
+            installed_models = self.brain.get_installed_models()
+            cloud_models = self.brain.get_cloud_models()
             detected_model = self.brain.detect_model()
+            hr = self.brain.orchestrator.hybrid_router
+            has_cloud = "openai_compatible" in self.brain.orchestrator.adapters
+            if hasattr(self.hud, "update_model_choices"):
+                cur_m = self.brain.selected_local_model if self.brain.hud_provider_mode == "LOCAL" else (
+                    self.brain.selected_cloud_model if self.brain.hud_provider_mode == "ONLINE" else ""
+                )
+                self.hud.update_model_choices(installed_models, cloud_models, self.brain.hud_provider_mode, cur_m)
             if hasattr(self.hud, "post_model"):
-                self.hud.post_model(detected_model)
+                self.hud.post_model(f"{detected_model} [{self.brain.hud_provider_mode} | {hr.mode.value}]")
+            if hasattr(self.hud, "post_ai_status"):
+                self.hud.post_ai_status(self.brain.hud_provider_mode, detected_model, "ollama", "Ready")
+            if has_cloud:
+                cloud_ok = self.brain.orchestrator.adapters["openai_compatible"].health_check(timeout_s=2.0)
+                self.hud.post_log(f"Cloud Provider (OpenRouter): {'CONNECTED' if cloud_ok else 'UNAVAILABLE (local fallback active)'}")
         except Exception:
             pass
         # Handover smoothly to startup salute
@@ -166,6 +231,69 @@ class Jarvis:
             self.hud.root.after(350, self.trigger_startup_salute)
         else:
             self.trigger_startup_salute()
+
+    def _on_hud_model_switch(self, hud_mode: str, selected_model: Optional[str]) -> None:
+        """Handle live AI provider/model switching from the HUD without restarting."""
+        def _worker() -> None:
+            info = self.brain.set_hud_provider_mode(hud_mode, selected_model)
+            mode_up = info["hud_mode"]
+            chosen = info["selected_model"] or "auto"
+            if mode_up == "LOCAL":
+                local_ok = self.brain.is_ollama_available()
+                installed = self.brain.get_installed_models() if local_ok else []
+                if not local_ok:
+                    msg = "Local Ollama is offline. Run 'ollama serve' to start local inference."
+                    self.hud.post_log(msg)
+                    if hasattr(self.hud, "post_ai_status"):
+                        self.hud.post_ai_status("OFFLINE", chosen, "ollama", "Ollama not running")
+                    return
+                if selected_model and installed and selected_model not in installed:
+                    msg = f"Local model '{selected_model}' not found in Ollama. Run: ollama pull {selected_model}"
+                    self.hud.post_log(msg)
+                    if hasattr(self.hud, "post_ai_status"):
+                        self.hud.post_ai_status("ERROR", selected_model, "ollama", "Model not installed")
+                    return
+                if hasattr(self.hud, "post_ai_status"):
+                    self.hud.post_ai_status("LOCAL", chosen, "ollama", "Local inference ready")
+                self.hud.post_log(f"AI switched to LOCAL ({chosen}).")
+            elif mode_up == "ONLINE":
+                if not self.brain.is_cloud_configured():
+                    msg = "OpenRouter API key is not configured in .env (JARVIS_OPENAI_API_KEY)."
+                    self.hud.post_log(msg)
+                    if hasattr(self.hud, "post_ai_status"):
+                        self.hud.post_ai_status("ERROR", chosen, "openai_compatible", "API key missing")
+                    return
+                cloud_adapter = self.brain.orchestrator.adapters.get("openai_compatible")
+                healthy = cloud_adapter.health_check(timeout_s=3.0) if cloud_adapter else False
+                tag = "ONLINE" if healthy else "OFFLINE"
+                detail = "OpenRouter ready" if healthy else "Cloud endpoint unreachable"
+                if hasattr(self.hud, "post_ai_status"):
+                    self.hud.post_ai_status(tag, chosen, "openai_compatible", detail)
+                self.hud.post_log(f"AI switched to ONLINE ({chosen}) — {detail}.")
+            else:
+                if hasattr(self.hud, "post_ai_status"):
+                    self.hud.post_ai_status("AUTO", "HybridRouter", "hybrid", "Automatic local/cloud routing")
+                self.hud.post_log("AI switched to AUTO (HybridRouter).")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sync_hud_ai_status(self) -> None:
+        """Reflect the actual model & provider used on the HUD after inference."""
+        actual_model = self.brain.last_model or "—"
+        actual_prov = self.brain.last_provider or "ollama"
+        if self.brain.last_error:
+            tag = "ERROR"
+            detail = self.brain.last_error[:48]
+        elif actual_prov == "ollama":
+            tag = "LOCAL"
+            detail = f"{self.brain.hud_provider_mode} mode"
+        else:
+            tag = "ONLINE"
+            detail = f"{self.brain.hud_provider_mode} mode"
+        if hasattr(self.hud, "post_ai_status"):
+            self.hud.post_ai_status(tag, actual_model, actual_prov, detail)
+        if hasattr(self.hud, "post_model"):
+            self.hud.post_model(f"{actual_model} [{tag} | {self.brain.hud_provider_mode}]")
 
     def shutdown(self) -> None:
         """Cleanly shut down all background telemetry engines, monitors, and speech threads."""
@@ -179,19 +307,34 @@ class Jarvis:
                 self.model_health_tracker.stop()
             except Exception:
                 pass
+        if hasattr(self, "mcp_bridge") and self.mcp_bridge:
+            try:
+                self.mcp_bridge.shutdown()
+            except Exception:
+                pass
+        if hasattr(self, "runtime") and self.runtime:
+            try:
+                self.runtime.shutdown(wait=False)
+            except Exception:
+                pass
         if hasattr(self, "audio") and hasattr(self.audio, "_tts"):
             try:
                 self.audio._tts.shutdown()
             except Exception:
                 pass
 
-    def toggle_sandbox(self, explicit_state: Optional[bool] = None) -> None:
-        """Toggle or set Sandbox mode, update UI, persist to memory, and log."""
-        if explicit_state is not None:
-            self.sandbox_mode = bool(explicit_state)
-        else:
-            self.sandbox_mode = not self.sandbox_mode
+    def toggle_sandbox(self, explicit_state: Optional[bool] = None, source: str = "ui") -> None:
+        """Toggle or set Sandbox mode, update UI, persist to memory, and audit."""
+        target_state = bool(explicit_state) if explicit_state is not None else (not self.sandbox_mode)
+        allowed, reason = self.security.can_toggle_sandbox(target_state, source=source)
+        if not allowed:
+            self.logger.warning(reason)
+            self.hud.post_log(reason)
+            self.audio.speak(reason)
+            return
 
+        self.sandbox_mode = target_state
+        self.security.sandbox_mode = self.sandbox_mode
         self.gui.set_sandbox_mode(self.sandbox_mode)
         if hasattr(self.hud, "set_sandbox_enabled"):
             self.hud.set_sandbox_enabled(self.sandbox_mode)
@@ -300,6 +443,13 @@ class Jarvis:
     def abort(self) -> None:
         """Immediately abort active generation, tool execution, and speech playback."""
         self._abort_event.set()
+        if hasattr(self, "mcp_bridge") and self.mcp_bridge:
+            try:
+                self.mcp_bridge.shutdown()
+            except Exception:
+                pass
+        if hasattr(self, "runtime") and self.runtime:
+            self.runtime.cancel_all()
         self.gui.abort()
         self.audio.interrupt()
         self.hud.post_log("Execution interrupted by user.")
@@ -361,16 +511,27 @@ class Jarvis:
         phrase = self.audio.listen_once()
         if phrase:
             self.hud.post_timeline("heard", phrase)
-            self._run(phrase)
+            self._submit_runtime_task(phrase, priority=10)
 
-    def submit(self, text: str) -> None:
+    def submit(self, text: str) -> TaskHandle:
         # Barge-in: if JARVIS is currently speaking, new input immediately halts speech
         if hasattr(self.audio, "is_speaking") and self.audio.is_speaking():
             self.audio.interrupt()
         self.hud.post_timeline("heard", text)
-        threading.Thread(target=lambda: self._run(text), daemon=True).start()
+        return self._submit_runtime_task(text, priority=20)
 
-    def _run(self, text: str) -> None:
+    def _submit_runtime_task(self, text: str, priority: int = 20) -> TaskHandle:
+        """Submit a user command to the durable AgentRuntime with timeout and cancellation."""
+        spec = TaskSpec(
+            name=f"request:{text[:48]}",
+            agent_role=AgentRole.SYSTEMS,
+            priority=priority,
+            timeout_s=getattr(SETTINGS, "request_timeout_s", 180.0) + 15.0,
+            payload={"text": text},
+        )
+        return self.runtime.submit(spec, lambda ctx: self._run(text, runtime_ctx=ctx))
+
+    def _run(self, text: str, runtime_ctx: Optional[TaskContext] = None) -> None:
         if not self._processing.acquire(blocking=False):
             self.hud.post_log("Already processing a request. Please wait a moment.")
             return
@@ -378,9 +539,11 @@ class Jarvis:
         self.gui.reset_abort()
         self.audio.set_command_busy(True)
         self.watchdog.notify_start(text)
+        corr_id = runtime_ctx.correlation_id if runtime_ctx else None
         profiler = StageProfiler(
             log_file=getattr(SETTINGS, "telemetry_file", "logs/telemetry.jsonl"),
             logger=self.logger,
+            correlation_id=corr_id,
         )
         try:
             self.memory.record("command", text)
@@ -398,6 +561,9 @@ class Jarvis:
 
             with profiler.measure("routing"):
                 intent = self.router.route(text)
+            if runtime_ctx:
+                runtime_ctx.check_cancelled()
+                runtime_ctx.checkpoint(1, {"stage": "routed", "intent": intent.name})
             self.hud.post_timeline("intent", f"{intent.name} — confidence {intent.confidence:.0%}")
 
             # Complex multi-step reasoning plan-before-act check
@@ -436,10 +602,10 @@ class Jarvis:
             # ── Sandbox mode toggles & querying ─────────────────────────────
             if intent.name == "set_sandbox":
                 req_state = bool(intent.arguments.get("enabled", True)) if intent.arguments else True
-                self.toggle_sandbox(explicit_state=req_state)
+                self.toggle_sandbox(explicit_state=req_state, source="voice")
                 return
             if intent.name == "toggle_sandbox":
-                self.toggle_sandbox()
+                self.toggle_sandbox(source="voice")
                 return
             if intent.name == "query_sandbox":
                 st = "ON (Guardrails active)" if self.sandbox_mode else "OFF (Unrestricted execution)"
@@ -468,6 +634,36 @@ class Jarvis:
 
             if intent.name == "session_briefing":
                 self.session_briefing()
+                return
+
+            if intent.name == "set_hybrid_mode":
+                req_mode = str((intent.arguments or {}).get("mode", "local_first"))
+                self.brain.orchestrator.hybrid_router.set_mode(req_mode)
+                ans = f"Hybrid AI routing set to {req_mode.upper()}."
+                if hasattr(self.hud, "post_model"):
+                    self.hud.post_model(f"ROUTING [{req_mode}]")
+                self.hud.post_timeline("routing", ans)
+                self.audio.speak(ans)
+                return
+
+            if intent.name == "query_hybrid_mode":
+                hr = self.brain.orchestrator.hybrid_router
+                ans = f"Hybrid routing is {hr.mode.value.upper()} (session cloud cost: ${hr.session_cost_usd:.4f})."
+                self.hud.post_timeline("routing", ans)
+                self.audio.speak(ans)
+                return
+
+            if intent.name == "research":
+                query = str((intent.arguments or {}).get("query", text))
+                self.hud.post_status("THINKING")
+                with profiler.measure("research_agent"):
+                    res = self.agent_dispatcher.run_sync(
+                        AgentRole.RESEARCH,
+                        query,
+                        correlation_id=profiler.correlation_id,
+                    )
+                self.hud.post_timeline("research", res.summary)
+                self.audio.speak(res.summary)
                 return
 
             # ── Conversational intents (no tool call) ───────────────────
@@ -517,7 +713,10 @@ class Jarvis:
                 )
                 self.logger.info(f"Casual Chat route: tier={tier.upper()}, model={model_to_use}, mode={self.modes.current_mode}")
                 if hasattr(self.hud, "post_model"):
-                    self.hud.post_model(f"{model_to_use} [{self.modes.current_mode.upper()}]")
+                    hr_mode = self.brain.orchestrator.hybrid_router.mode.value
+                    cap = self.brain.orchestrator.registry.get(model_to_use)
+                    loc_tag = "LOCAL" if (cap is None or cap.is_local) else "CLOUD"
+                    self.hud.post_model(f"{model_to_use} [{loc_tag} | {hr_mode}]")
 
                 episodic_ctx = self.memory.build_episodic_context(text, top_k=3)
                 persona_ctx = self.memory.build_persona_context(chat_turn_limit=6)
@@ -549,16 +748,20 @@ class Jarvis:
                 with profiler.measure("tts"):
                     for sentence in self.brain.stream_chat_sentences(
                         messages,
-                        model_override=model_to_use,
+                        model_override=None,
                         system_prompt_addon=combined_addon,
                         is_casual_chat=True,
                         abort_event=self._abort_event,
+                        complexity=tier,
+                        contains_local_memory=bool(episodic_ctx),
+                        use_hybrid=True,
                     ):
                         if self._abort_event.is_set():
                             break
                         full_answer.append(sentence)
                         self.hud.post_context(sentence)
                         self.audio.speak_sentence(sentence)
+                self._sync_hud_ai_status()
 
                 if self._abort_event.is_set():
                     self.hud.post_timeline("stopped", "Streaming cancelled by user.")
@@ -571,27 +774,66 @@ class Jarvis:
                 self.audio.start_follow_up_window()
                 return
 
+            if intent.name == "clarify":
+                clarify_prompt = (intent.arguments or {}).get(
+                    "prompt",
+                    "Could you clarify what you would like me to do?",
+                )
+                self.hud.post_timeline("clarify", clarify_prompt)
+                self.audio.speak(clarify_prompt)
+                self.audio.start_follow_up_window()
+                return
+
+            if intent.tool in {"get_repo_status", "list_serial_ports", "lookup_pinout"}:
+                role = self.agent_dispatcher.role_for_intent(intent.tool) or AgentRole.SYSTEMS
+                self.hud.post_status("ACTING")
+                with profiler.measure("agent_dispatch"):
+                    agent_res = self.agent_dispatcher.run_sync(
+                        role,
+                        text,
+                        context={"tool": intent.tool, "arguments": intent.arguments or {}},
+                        correlation_id=profiler.correlation_id,
+                    )
+                self.memory.record("outcome", agent_res.summary, intent=intent.name, ok=agent_res.ok, correlation_id=profiler.correlation_id)
+                self.hud.post_timeline("verified" if agent_res.ok else "blocked", agent_res.summary)
+                self.audio.speak(agent_res.summary)
+                self.audio.start_follow_up_window()
+                return
+
             if intent.tool and intent.arguments is not None:
                 if self._abort_event.is_set():
                     self.hud.post_timeline("stopped", "Action cancelled by user.")
                     return
-                # Mode permission check (enforced only when Sandbox is ON)
-                if self.sandbox_mode and not self.modes.is_tool_allowed(intent.tool):
-                    blocked_msg = f"Tool '{intent.tool}' is restricted in {self.modes.current_mode.upper()} mode."
-                    self.hud.post_log(blocked_msg)
-                    self.audio.speak(blocked_msg)
-                    return
-
                 # Pydantic schema validation
                 valid, validated_args, val_err = self.tool_registry.validate_tool_call(intent.tool, intent.arguments)
                 tool_args = validated_args if valid else intent.arguments
                 if not valid:
                     self.logger.warning(f"Schema validation warning for {intent.tool}: {val_err}")
 
-                # High-impact confirmation guard (enforced only when Sandbox is ON)
-                if self.sandbox_mode and self.tool_registry.is_high_impact(intent.tool):
+                # Security policy & consent gate
+                mode_allowed = self.modes.is_tool_allowed(intent.tool)
+                decision = self.security.evaluate_tool(
+                    intent.tool,
+                    tool_args,
+                    actor="intent_router",
+                    mode_allowed=mode_allowed,
+                    correlation_id=profiler.correlation_id,
+                )
+                if not decision.allowed:
+                    self.hud.post_log(decision.reason)
+                    self.audio.speak(decision.reason)
+                    return
+
+                if decision.requires_confirmation or (self.sandbox_mode and self.tool_registry.is_high_impact(intent.tool)):
                     prompt = f"Confirm execution of high-impact action: {intent.tool}({tool_args})"
-                    if not self._confirm_action(prompt):
+                    if not self.security.authorize_with_consent(
+                        decision,
+                        prompt,
+                        self._confirm_action,
+                        actor="intent_router",
+                        action_name=f"tool:{intent.tool}",
+                        correlation_id=profiler.correlation_id,
+                    ):
                         declined_msg = f"Action '{intent.tool}' was declined."
                         self.hud.post_timeline("declined", declined_msg)
                         self.audio.speak(declined_msg)
@@ -633,6 +875,13 @@ class Jarvis:
                 context_blocks.append(episodic_ctx)
             if recent_ctx:
                 context_blocks.append(f"Recent local context (private):\n{recent_ctx}")
+            try:
+                plan = self.task_planner.plan(text)
+                if plan and len(plan.steps) > 1:
+                    step_lines = "\n".join(f"{idx + 1}. {s.description}" for idx, s in enumerate(plan.steps))
+                    context_blocks.append(f"Suggested multi-step execution plan:\n{step_lines}")
+            except Exception:
+                pass
             context_blocks.append(f"User request: {text}")
             messages: List[Dict[str, Any]] = [{"role": "user", "content": "\n\n".join(context_blocks)}]
             completed_actions: set[str] = set()
@@ -657,12 +906,25 @@ class Jarvis:
                     tone_state=tone_state,
                 )
                 with profiler.measure("planning"):
+                    allowed_tools = self.modes.get_config().allowed_tools
+                    tool_schemas = self.tool_registry.get_ollama_tool_schemas(
+                        allowed_tools=allowed_tools if self.sandbox_mode else None
+                    )
                     reply = self.brain.chat(
                         messages,
-                        model_override=model_to_use,
+                        model_override=None,
                         system_prompt_addon=combined_planner_addon,
                         abort_event=self._abort_event,
+                        tools=tool_schemas,
+                        complexity=tier,
+                        contains_local_memory=bool(episodic_ctx or recent_ctx),
+                        use_hybrid=True,
                     )
+                    self._sync_hud_ai_status()
+                    if getattr(self.brain, "last_usage_tokens", 0) > 0:
+                        profiler.record_metric("llm_tokens", float(self.brain.last_usage_tokens), unit="tokens", tags={"model": model_to_use})
+                    if getattr(self.brain, "last_latency_ms", 0.0) > 0.0:
+                        profiler.record_metric("llm_latency", float(self.brain.last_latency_ms), unit="ms", tags={"model": model_to_use})
                 if self._abort_event.is_set():
                     self.hud.post_timeline("stopped", "Planning stopped by user.")
                     break
@@ -691,13 +953,6 @@ class Jarvis:
                     if isinstance(args, str):
                         args = json.loads(args or "{}")
 
-                    # Mode check (enforced only when Sandbox is ON)
-                    if self.sandbox_mode and not self.modes.is_tool_allowed(name):
-                        msg = f"Tool '{name}' is restricted in {self.modes.current_mode.upper()} mode."
-                        self.hud.post_timeline("blocked", msg)
-                        self.audio.speak(msg)
-                        return
-
                     # Pydantic schema validation
                     valid, validated_args, val_err = self.tool_registry.validate_tool_call(name, args)
                     if valid:
@@ -705,10 +960,30 @@ class Jarvis:
                     else:
                         self.logger.warning(f"Schema validation fallback for {name}: {val_err}")
 
-                    # High-impact confirmation guard (enforced only when Sandbox is ON)
-                    if self.sandbox_mode and self.tool_registry.is_high_impact(name):
+                    # Security policy & consent gate
+                    mode_allowed = self.modes.is_tool_allowed(name)
+                    decision = self.security.evaluate_tool(
+                        name,
+                        args,
+                        actor="llm_planner",
+                        mode_allowed=mode_allowed,
+                        correlation_id=profiler.correlation_id,
+                    )
+                    if not decision.allowed:
+                        self.hud.post_timeline("blocked", decision.reason)
+                        self.audio.speak(decision.reason)
+                        return
+
+                    if decision.requires_confirmation or (self.sandbox_mode and self.tool_registry.is_high_impact(name)):
                         prompt = f"Confirm execution of high-impact action: {name}({args})"
-                        if not self._confirm_action(prompt):
+                        if not self.security.authorize_with_consent(
+                            decision,
+                            prompt,
+                            self._confirm_action,
+                            actor="llm_planner",
+                            action_name=f"tool:{name}",
+                            correlation_id=profiler.correlation_id,
+                        ):
                             msg = f"Action '{name}' was declined by user."
                             self.hud.post_timeline("declined", msg)
                             self.audio.speak(msg)
@@ -751,6 +1026,14 @@ class Jarvis:
             message = f"Blocked: {exc}"
             self.memory.record("outcome", message, ok=False)
             self.hud.post_timeline("blocked", message); self.audio.speak(message)
+            profiler.flush(
+                event_name=intent.name if 'intent' in locals() else "error",
+                request_text=text,
+                ok=False,
+                error_category=classify_error(exc),
+            )
+            if runtime_ctx is not None:
+                raise
         finally:
             perf_summary = profiler.format_perf_summary()
             if perf_summary:
