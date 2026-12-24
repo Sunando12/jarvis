@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.models.registry import ModelCapability, ModelCapabilityRegistry
+from core.security.cloud_consent import (
+    CloudConsentManager,
+    CloudConsentResponse,
+    classify_sensitive_content,
+)
 
 
 class HybridRoutingMode(str, Enum):
@@ -50,8 +55,9 @@ class HybridRouter:
         mode: HybridRoutingMode = HybridRoutingMode.LOCAL_FIRST,
         max_session_cost_usd: float = 1.00,
         manual_model: Optional[str] = None,
-        cloud_consent_cb: Optional[Callable[[str], bool]] = None,
+        cloud_consent_cb: Optional[Callable[[Any], Any]] = None,
         strict_provider: bool = False,
+        consent_manager: Optional[CloudConsentManager] = None,
     ) -> None:
         self.registry = registry or ModelCapabilityRegistry()
         self.mode = mode
@@ -59,6 +65,7 @@ class HybridRouter:
         self.manual_model = manual_model
         self.cloud_consent_cb = cloud_consent_cb or (lambda _prompt: False)
         self.strict_provider = strict_provider
+        self.consent_manager = consent_manager
         self.session_cost_usd: float = 0.0
 
     def set_mode(
@@ -131,12 +138,41 @@ class HybridRouter:
         cloud_pick = _pick(cloud_caps, complexity)
 
         # Check whether cloud is permitted at all
+        classification = classify_sensitive_content(
+            messages,
+            privacy_sensitive=privacy_sensitive,
+            contains_local_memory=contains_local_memory,
+        )
         cloud_permitted = bool(cloud_available and cloud_pick is not None and not budget_exceeded)
         privacy_blocked = False
-        if cloud_permitted and sensitive:
-            if not self.cloud_consent_cb("Sensitive or local-memory content detected. Allow sending to cloud AI provider?"):
+        privacy_reason = ""
+        if cloud_permitted and (classification.hard_blocked or sensitive):
+            if self.consent_manager is not None:
+                ev = self.consent_manager.evaluate(
+                    provider=cloud_pick.provider,
+                    model=cloud_pick.name,
+                    classification=classification,
+                    interactive_cb=self.cloud_consent_cb,
+                )
+                if not ev.allowed:
+                    cloud_permitted = False
+                    privacy_blocked = True
+                    privacy_reason = ev.reason
+            elif classification.hard_blocked:
                 cloud_permitted = False
                 privacy_blocked = True
+                privacy_reason = f"Hard security block: {'; '.join(classification.hard_blocked_reasons)}"
+            else:
+                reply = self.cloud_consent_cb("Sensitive or local-memory content detected. Allow sending to cloud AI provider?")
+                approved = (
+                    reply.decision in {"allow_once", "allow_session", "remember"}
+                    if isinstance(reply, CloudConsentResponse)
+                    else bool(reply)
+                )
+                if not approved:
+                    cloud_permitted = False
+                    privacy_blocked = True
+                    privacy_reason = "privacy consent declined"
 
         # 1. OFFLINE_ONLY
         if self.mode == HybridRoutingMode.OFFLINE_ONLY:

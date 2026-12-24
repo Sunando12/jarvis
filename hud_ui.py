@@ -67,6 +67,14 @@ class JarvisHUD:
     def set_model_switch_handler(self, callback: Callable[[str, str | None], None]) -> None:
         self._on_model_switch = callback
 
+    def set_privacy_handlers(self, **_kwargs: object) -> None:
+        pass
+
+    def ask_cloud_consent(self, req: object) -> object:
+        from core.security.cloud_consent import CloudConsentResponse
+        reason = getattr(req, "reason", str(req))
+        return CloudConsentResponse("allow_once" if self.confirm(reason) else "deny_local")
+
     def post_ai_status(self, status_tag: str, model_name: str, provider: str, detail: str = "") -> None:
         self.events.put(("status_ai", f"{status_tag}: {model_name} ({provider})"))
 

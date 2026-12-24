@@ -28,7 +28,7 @@ from watchdog import AssistantWatchdog
 from core.planner import TaskPlanner
 from core.grounding import GroundingVerifier
 from core.telemetry import ErrorCategory, StageProfiler, classify_error
-from core.security import SecurityAuditLog, SecurityPolicyEngine
+from core.security import CloudConsentManager, SecurityAuditLog, SecurityPolicyEngine
 from core.runtime import AgentRole, AgentRuntime, TaskContext, TaskHandle, TaskSpec
 from core.agents import AgentDispatcher
 from core.research import ResearchEngine
@@ -105,11 +105,13 @@ class Jarvis:
         else:
             self.sandbox_mode = getattr(SETTINGS, "sandbox_mode", True)
         self.gui.set_sandbox_mode(self.sandbox_mode)
+        self.audit_log = SecurityAuditLog()
         self.security = SecurityPolicyEngine(
             sandbox_mode=self.sandbox_mode,
-            audit_log=SecurityAuditLog(),
+            audit_log=self.audit_log,
             workspace_root=Path(__file__).resolve().parent,
         )
+        self.consent_manager = CloudConsentManager(audit_log=self.audit_log)
         self.runtime = AgentRuntime(max_workers=4, memory_store=self.memory)
         self.runtime.start()
         self.research_engine = ResearchEngine()
@@ -131,8 +133,17 @@ class Jarvis:
             self.hud.set_sandbox_handler(self.toggle_sandbox)
         if hasattr(self.hud, "set_model_switch_handler"):
             self.hud.set_model_switch_handler(self._on_hud_model_switch)
+        if hasattr(self.hud, "set_privacy_handlers"):
+            self.hud.set_privacy_handlers(
+                status_cb=self.consent_manager.get_status_snapshot,
+                mode_cb=self._on_privacy_mode_change,
+                revoke_cb=self._on_privacy_revoke,
+            )
         try:
-            self.brain.orchestrator.hybrid_router.cloud_consent_cb = self._confirm_action
+            self.brain.orchestrator.hybrid_router.consent_manager = self.consent_manager
+            self.brain.orchestrator.hybrid_router.cloud_consent_cb = getattr(
+                self.hud, "ask_cloud_consent", self._confirm_action
+            )
         except Exception:
             pass
         if hasattr(self.hud, "set_sandbox_enabled"):
@@ -231,6 +242,14 @@ class Jarvis:
             self.hud.root.after(350, self.trigger_startup_salute)
         else:
             self.trigger_startup_salute()
+
+    def _on_privacy_mode_change(self, mode_str: str) -> None:
+        self.consent_manager.set_mode(mode_str)
+        self.hud.post_log(f"Cloud privacy consent mode set to: {mode_str}")
+
+    def _on_privacy_revoke(self) -> None:
+        self.consent_manager.revoke_all()
+        self.hud.post_log("All persisted and session cloud permissions revoked.")
 
     def _on_hud_model_switch(self, hud_mode: str, selected_model: Optional[str]) -> None:
         """Handle live AI provider/model switching from the HUD without restarting."""

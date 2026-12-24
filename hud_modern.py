@@ -260,6 +260,12 @@ class JarvisHUD:
                                        fg=_C["text_dim"], bg=_C["panel_inner"], font=self._fn_small, padx=6)
         self._lbl_ai_active.pack(side="left", fill="x", expand=True)
 
+        self._btn_ai_privacy = tk.Button(
+            self._ai_bar, text="⚙ PRIVACY", command=self.open_privacy_settings,
+            bg=_C["panel"], fg=_C["cyan_dim"], relief="flat", font=self._fn_small,
+            padx=8, pady=2, cursor="hand2", highlightbackground=_C["panel_edge"], highlightthickness=1)
+        self._btn_ai_privacy.pack(side="right", padx=(4, 8), pady=4)
+
         # ── Main area: Left panel | Central Core | Right panel ──────────
         self._body = tk.Frame(self.root, bg=_C["bg"])
         self._body.pack(fill="both", expand=True, padx=6, pady=4)
@@ -580,6 +586,200 @@ class JarvisHUD:
 
     def set_model_switch_handler(self, callback: Callable[[str, Optional[str]], None]) -> None:
         self._on_model_switch = callback
+
+    def set_privacy_handlers(
+        self,
+        *,
+        status_cb: Optional[Callable[[], dict]] = None,
+        mode_cb: Optional[Callable[[str], None]] = None,
+        revoke_cb: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._on_privacy_status = status_cb
+        self._on_privacy_mode_change = mode_cb
+        self._on_privacy_revoke = revoke_cb
+
+    def ask_cloud_consent(self, req: Any) -> Any:
+        """Thread-safe modal Cloud Privacy Consent dialog."""
+        import threading
+        from core.security.cloud_consent import CloudConsentResponse
+
+        result_holder: list[CloudConsentResponse] = []
+        done_evt = threading.Event()
+
+        def _render() -> None:
+            dlg = tk.Toplevel(self.root)
+            dlg.title("J.A.R.V.I.S. — Cloud Privacy & Consent")
+            dlg.configure(bg=_C["bg"])
+            dlg.geometry("540x380")
+            dlg.transient(self.root)
+            dlg.grab_set()
+
+            tk.Label(dlg, text="CLOUD DATA TRANSMISSION CONSENT", fg=_C["cyan"], bg=_C["bg"],
+                     font=self._fn_header, anchor="w").pack(fill="x", padx=14, pady=(12, 4))
+
+            provider = getattr(req, "provider", "cloud")
+            model = getattr(req, "model", "unknown")
+            categories = list(getattr(req, "categories", []) or [])
+            reason = getattr(req, "reason", str(req))
+            summary = getattr(req, "transmission_summary", "")
+
+            info_box = tk.Frame(dlg, bg=_C["panel"], highlightbackground=_C["panel_edge"], highlightthickness=1)
+            info_box.pack(fill="both", expand=True, padx=14, pady=6)
+
+            for k, v in [
+                ("Why:", reason),
+                ("Provider:", f"{provider} ({model})"),
+                ("Categories:", ", ".join(categories) if categories else "ordinary_chat"),
+                ("Payload:", summary or "Protected conversation context (raw secrets excluded)"),
+            ]:
+                row = tk.Frame(info_box, bg=_C["panel"])
+                row.pack(fill="x", padx=10, pady=4)
+                tk.Label(row, text=k, fg=_C["cyan_dim"], bg=_C["panel"], font=self._fn_small, width=12, anchor="nw").pack(side="left")
+                tk.Label(row, text=v, fg=_C["text"], bg=_C["panel"], font=self._fn_small, wraplength=370, justify="left", anchor="w").pack(side="left", fill="x", expand=True)
+
+            remember_var = tk.BooleanVar(value=False)
+            expiry_var = tk.StringVar(value="30 days")
+            opt_row = tk.Frame(dlg, bg=_C["bg"])
+            opt_row.pack(fill="x", padx=14, pady=4)
+            tk.Checkbutton(opt_row, text="Remember my choice", variable=remember_var,
+                           fg=_C["text"], bg=_C["bg"], selectcolor=_C["panel"],
+                           activebackground=_C["bg"], font=self._fn_small).pack(side="left")
+            tk.Label(opt_row, text="Expiry:", fg=_C["text_dim"], bg=_C["bg"], font=self._fn_small).pack(side="left", padx=(14, 4))
+            ttk.Combobox(opt_row, textvariable=expiry_var, state="readonly", width=10,
+                         values=["7 days", "30 days", "90 days", "Never"]).pack(side="left")
+
+            def _parse_days() -> Optional[int]:
+                val = expiry_var.get().strip().lower()
+                if val.startswith("7"):
+                    return 7
+                if val.startswith("30"):
+                    return 30
+                if val.startswith("90"):
+                    return 90
+                return None
+
+            def _finish(decision: str) -> None:
+                eff = "remember" if (decision == "allow_once" and remember_var.get()) else decision
+                result_holder.append(
+                    CloudConsentResponse(
+                        decision=eff,
+                        remember_categories=categories,
+                        remember_provider=provider,
+                        expiry_days=_parse_days(),
+                    )
+                )
+                dlg.destroy()
+                done_evt.set()
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: _finish("deny_local"))
+
+            btn_row = tk.Frame(dlg, bg=_C["bg"])
+            btn_row.pack(fill="x", padx=14, pady=(6, 12))
+            tk.Button(btn_row, text="Allow Once", command=lambda: _finish("allow_once"),
+                      bg=_C["panel"], fg=_C["cyan"], relief="flat", font=self._fn_small, padx=8, pady=5).pack(side="left", padx=2)
+            tk.Button(btn_row, text="Allow for This Session", command=lambda: _finish("allow_session"),
+                      bg="#0e3a4c", fg=_C["cyan_glow"], relief="flat", font=self._fn_small, padx=8, pady=5).pack(side="left", padx=2)
+            tk.Button(btn_row, text="Save Preference", command=lambda: _finish("remember"),
+                      bg="#103d2a", fg=_C["green"], relief="flat", font=self._fn_small, padx=8, pady=5).pack(side="left", padx=2)
+            tk.Button(btn_row, text="Deny & Use Local", command=lambda: _finish("deny_local"),
+                      bg="#331600", fg=_C["amber"], relief="flat", font=self._fn_small, padx=8, pady=5).pack(side="right", padx=2)
+
+        if threading.current_thread() is threading.main_thread():
+            _render()
+            self.root.wait_window() if not done_evt.is_set() else None
+        else:
+            self.root.after(0, _render)
+            done_evt.wait(timeout=120.0)
+
+        return result_holder[0] if result_holder else CloudConsentResponse(decision="deny_local")
+
+    def open_privacy_settings(self) -> None:
+        """Open the Cloud Privacy & Consent Settings dialog."""
+        snap = self._on_privacy_status() if getattr(self, "_on_privacy_status", None) else {"mode": "ask_every_time", "allowed_providers": {}, "session_grants": {}}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("J.A.R.V.I.S. — Cloud Privacy & Consent Settings")
+        dlg.configure(bg=_C["bg"])
+        dlg.geometry("520x360")
+        dlg.transient(self.root)
+
+        tk.Label(dlg, text="CLOUD PRIVACY & CONSENT SETTINGS", fg=_C["cyan"], bg=_C["bg"],
+                 font=self._fn_header, anchor="w").pack(fill="x", padx=14, pady=(12, 6))
+
+        mode_var = tk.StringVar(value=str(snap.get("mode", "ask_every_time")))
+        local_only_var = tk.BooleanVar(value=mode_var.get() == "local_only")
+
+        mode_frame = tk.Frame(dlg, bg=_C["panel"], highlightbackground=_C["panel_edge"], highlightthickness=1)
+        mode_frame.pack(fill="x", padx=14, pady=6)
+        tk.Label(mode_frame, text="Consent Mode:", fg=_C["cyan_dim"], bg=_C["panel"], font=self._fn_small).pack(side="left", padx=8, pady=8)
+        mode_combo = ttk.Combobox(
+            mode_frame,
+            textvariable=mode_var,
+            state="readonly",
+            width=22,
+            values=["ask_every_time", "allow_session", "remember", "local_only"],
+        )
+        mode_combo.pack(side="left", padx=6, pady=8)
+
+        def _apply_mode(_e: object = None) -> None:
+            chosen = mode_var.get()
+            local_only_var.set(chosen == "local_only")
+            if getattr(self, "_on_privacy_mode_change", None):
+                self._on_privacy_mode_change(chosen)
+
+        mode_combo.bind("<<ComboboxSelected>>", _apply_mode)
+
+        def _toggle_local_only() -> None:
+            chosen = "local_only" if local_only_var.get() else "ask_every_time"
+            mode_var.set(chosen)
+            if getattr(self, "_on_privacy_mode_change", None):
+                self._on_privacy_mode_change(chosen)
+
+        tk.Checkbutton(
+            mode_frame, text="Local-Only Switch", variable=local_only_var, command=_toggle_local_only,
+            fg=_C["amber"], bg=_C["panel"], selectcolor=_C["bg"], activebackground=_C["panel"], font=self._fn_small,
+        ).pack(side="right", padx=8)
+
+        details = tk.Text(dlg, bg=_C["panel"], fg=_C["text"], font=self._fn_small, height=10, relief="flat")
+        details.pack(fill="both", expand=True, padx=14, pady=6)
+
+        def _render_details(cur_snap: dict) -> None:
+            lines = [f"Current Mode: {cur_snap.get('mode', 'ask_every_time')}", ""]
+            provs = cur_snap.get("allowed_providers") or {}
+            if provs:
+                lines.append("Persisted Provider Permissions:")
+                for p, info in provs.items():
+                    exp = info.get("expires_at")
+                    exp_txt = "Expired" if info.get("expired") else (time.strftime("%Y-%m-%d", time.localtime(exp)) if exp else "Never")
+                    lines.append(f"  - {p}: categories={', '.join(info.get('categories') or [])} | expiry={exp_txt}")
+            else:
+                lines.append("Persisted Provider Permissions: None")
+            sess = cur_snap.get("session_grants") or {}
+            lines.append("")
+            lines.append(f"Active Session Grants: {sess if sess else 'None'}")
+            lines.append("")
+            lines.append("Hard-Blocked (Never Sent to Cloud): passwords, API keys, tokens, .env, .ssh/private keys.")
+            details.configure(state="normal")
+            details.delete("1.0", tk.END)
+            details.insert("1.0", "\n".join(lines))
+            details.configure(state="disabled")
+
+        _render_details(snap)
+
+        btn_row = tk.Frame(dlg, bg=_C["bg"])
+        btn_row.pack(fill="x", padx=14, pady=(4, 12))
+
+        def _revoke_all() -> None:
+            if getattr(self, "_on_privacy_revoke", None):
+                self._on_privacy_revoke()
+            mode_var.set("ask_every_time")
+            local_only_var.set(False)
+            new_snap = self._on_privacy_status() if getattr(self, "_on_privacy_status", None) else {"mode": "ask_every_time", "allowed_providers": {}, "session_grants": {}}
+            _render_details(new_snap)
+
+        tk.Button(btn_row, text="Revoke All Permissions", command=_revoke_all,
+                  bg="#331600", fg=_C["red"], relief="flat", font=self._fn_small, padx=10, pady=5).pack(side="left")
+        tk.Button(btn_row, text="Close", command=dlg.destroy,
+                  bg=_C["panel"], fg=_C["cyan"], relief="flat", font=self._fn_small, padx=10, pady=5).pack(side="right")
 
     def post_ai_status(self, status_tag: str, model_name: str, provider: str, detail: str = "") -> None:
         import json
